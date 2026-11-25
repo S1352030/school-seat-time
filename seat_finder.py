@@ -1,12 +1,16 @@
 import json
-import os
 import time
+from collections import Counter
+from pathlib import Path
+
 import cv2
 import numpy as np
 from ultralytics import YOLO
 
+from seat_tracking import SeatTracker
+
 # ================= 模型與偵測微調參數（人與椅子分開調） =================
-MODEL_PATH = "yolo11s.pt"
+MODEL_PATH = Path(__file__).with_name("yolo11s.pt")
 IMG_SIZE = 640
 
 PERSON_CLASS_ID = 0
@@ -17,10 +21,8 @@ CHAIR_CONF = 0.28       # 椅子門檻稍低，減少被遮擋或桌面干擾時
 BASE_TRACK_CONF = min(PERSON_CONF, CHAIR_CONF)
 TRACK_IOU = 0.50        # NMS 框重疊門檻
 
-# ================= 餐廳找位與防誤判微調參數 =================
-SEATS_FILE = "seats.json"
-SEAT_PAD_RATIO = 0.18   # 椅框外擴比例（人坐著時身體會超出椅面）
-AWAY_GRACE_SEC = 10.0   # 離開幾秒內算「短暫離開/取餐中」，超過才算真正「空位(OPEN)」
+# 固定鏡頭的校正檔沿用原本的 JSON 座標格式。
+SEATS_FILE = Path("seats.json")
 
 # ================= 虛擬面板與溫度調控參數 =================
 BASE_TEMP = 26.0
@@ -40,49 +42,8 @@ BTN_TEMP_DOWN = (190, 235, 270, 280)
 BTN_TEMP_UP = (285, 235, 365, 280)
 
 
-def box_area(box):
-    x1, y1, x2, y2 = box
-    return max(0, x2 - x1) * max(0, y2 - y1)
-
-
-def intersection_area(box_a, box_b):
-    ax1, ay1, ax2, ay2 = box_a
-    bx1, by1, bx2, by2 = box_b
-    ix1 = max(ax1, bx1)
-    iy1 = max(ay1, by1)
-    ix2 = min(ax2, bx2)
-    iy2 = min(ay2, by2)
-    return max(0, ix2 - ix1) * max(0, iy2 - iy1)
-
-
-def expand_box(box, pad_ratio=0.18):
-    x1, y1, x2, y2 = box
-    w = x2 - x1
-    h = y2 - y1
-    px = int(w * pad_ratio)
-    py = int(h * pad_ratio)
-    return (x1 - px, y1 - py, x2 + px, y2 + py)
-
-
-def is_person_on_seat(person_box, seat_box):
-    """判斷人是否坐在椅子上：看中心點是否在擴充椅框內，或重疊比例是否達標"""
-    px1, py1, px2, py2 = person_box
-    cx = (px1 + px2) // 2
-    cy = (py1 + py2) // 2
-
-    expanded = expand_box(seat_box, pad_ratio=SEAT_PAD_RATIO)
-    ex1, ey1, ex2, ey2 = expanded
-
-    inter = intersection_area(person_box, expanded)
-    p_area = max(box_area(person_box), 1)
-    s_area = max(box_area(expanded), 1)
-
-    center_inside = (ex1 <= cx <= ex2) and (ey1 <= cy <= ey2)
-    return center_inside or (inter / s_area >= 0.18) or (inter / p_area >= 0.20)
-
-
 def load_saved_seats():
-    if os.path.exists(SEATS_FILE):
+    if SEATS_FILE.exists():
         try:
             with open(SEATS_FILE, "r", encoding="utf-8") as f:
                 data = json.load(f)
@@ -292,203 +253,135 @@ def draw_virtual_panel(people_count: int, open_count: int, busy_count: int, away
     return panel
 
 
+def draw_label(frame, label, x, y, color):
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    (width, height), baseline = cv2.getTextSize(label, font, 0.50, 1)
+    x = max(0, min(x, frame.shape[1] - width - 6))
+    y = max(height + 3, min(y, frame.shape[0] - baseline - 2))
+    cv2.rectangle(frame, (x, y - height - 3), (x + width + 5, y + baseline), (24, 26, 29), -1)
+    cv2.putText(frame, label, (x + 2, y), font, 0.50, color, 1, cv2.LINE_AA)
+
+
+def duration_text(seconds):
+    hours, remainder = divmod(int(seconds), 3600)
+    minutes, seconds = divmod(remainder, 60)
+    return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
+
+
+def annotate_frame(frame, boxes, tracker, now):
+    annotated = frame.copy()
+    people_count = 0
+    tracked_people = {}
+    chairs = []
+    if boxes is not None:
+        classes = boxes.cls.int().tolist()
+        ids = boxes.id.int().tolist() if boxes.id is not None else [None] * len(classes)
+        for cls, coords, score, person_id in zip(classes, boxes.xyxy.int().tolist(), boxes.conf.tolist(), ids):
+            box = tuple(coords)
+            if cls == PERSON_CLASS_ID and score >= PERSON_CONF:
+                people_count += 1
+                label = "Person"
+                if person_id is not None:
+                    tracked_people[person_id] = box
+                    label = f"P#{person_id}"
+                cv2.rectangle(annotated, box[:2], box[2:], (255, 180, 0), 2)
+                draw_label(annotated, label, box[0], box[1] - 3, (255, 220, 100))
+            elif cls == CHAIR_CLASS_ID and score >= CHAIR_CONF:
+                chairs.append(box)
+                if tracker.fixed:
+                    cv2.rectangle(annotated, box[:2], box[2:], (200, 120, 255), 1)
+
+    tracker.update(tracked_people, chairs, now)
+    counts = Counter(seat.status for seat in tracker.seats.values())
+    colors = {"OPEN": (100, 220, 100), "BUSY": (0, 175, 255), "AWAY": (0, 230, 255)}
+    for seat_id, seat in tracker.seats.items():
+        color = colors[seat.status]
+        label = f"S{seat_id} {seat.status}"
+        if seat.visit:
+            label += f" P#{seat.visit.person_id} {duration_text(seat.visit.seconds)}"
+        x1, y1, x2, y2 = seat.box
+        cv2.rectangle(annotated, (x1, y1), (x2, y2), color, 2)
+        draw_label(annotated, label, x1, y2 - 5, color)
+
+    mode = "FIXED" if tracker.fixed else "AUTO"
+    display = cv2.copyMakeBorder(annotated, 60, 0, 0, 0, cv2.BORDER_CONSTANT, value=(28, 30, 34))
+    cv2.putText(display, f"People: {people_count}     Seated: {counts['BUSY']}/{len(tracker.seats)}",
+                (12, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.72, (250, 250, 250), 2, cv2.LINE_AA)
+    cv2.putText(display, f"{mode}   Open: {counts['OPEN']}   Away: {counts['AWAY']}",
+                (12, 49), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (190, 210, 210), 1, cv2.LINE_AA)
+    return display, people_count, counts
+
+
 def main():
     model = YOLO(MODEL_PATH)
-
     cap = cv2.VideoCapture(0)
-    cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
-    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+    window = "Restaurant Seats | S: seats   P: pause   V: climate   Q: quit"
+    try:
+        if not cap.isOpened():
+            print("找不到鏡頭，請確認攝影機是否已連接或被其他程式佔用。")
+            return
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+        cv2.namedWindow(window)
+        fixed_seats = load_saved_seats()
+        tracker = SeatTracker(fixed_seats)
+        paused = False
+        show_climate = False
+        last_display = None
 
-    panel_win = "Virtual Control Panel"
-    cv2.namedWindow(panel_win)
-    cv2.setMouseCallback(panel_win, handle_panel_click)
+        def on_click(event, x, y, flags, param):
+            if show_climate and last_display is not None:
+                handle_panel_click(event, x - last_display.shape[1], y, flags, param)
 
-    seen_ids = set()
-    paused = False
-    last_display = None
-    last_raw_frame = None
-    last_panel = draw_virtual_panel(0, 0, 0, 0)
+        cv2.setMouseCallback(window, on_click)
+        now = 0.0
+        prev_tick = time.monotonic()
+        while True:
+            if not paused:
+                ok, frame = cap.read()
+                if not ok:
+                    print("無法讀取鏡頭畫面。")
+                    break
+                tick = time.monotonic()
+                dt = tick - prev_tick
+                prev_tick = tick
+                now += dt
+                result = model.track(frame, imgsz=IMG_SIZE, persist=True,
+                                     classes=[PERSON_CLASS_ID, CHAIR_CLASS_ID],
+                                     conf=BASE_TRACK_CONF, iou=TRACK_IOU, verbose=False)[0]
+                last_display, people_count, counts = annotate_frame(frame, result.boxes, tracker, now)
+                update_virtual_climate(people_count, now, dt)
 
-    fixed_seats = load_saved_seats()
-    seat_last_occupied = {}
-    chair_last_occupied = {}
-
-    prev_time = time.time()
-
-    while cap.isOpened():
-        now = time.time()
-        dt = now - prev_time
-        prev_time = now
-
-        if not paused:
-            ok, frame = cap.read()
-            if not ok:
-                print("找不到攝影機畫面")
-                break
-
-            last_raw_frame = frame.copy()
-            annotated = frame.copy()
-
-            results = model.track(
-                frame,
-                imgsz=IMG_SIZE,
-                persist=True,
-                classes=[PERSON_CLASS_ID, CHAIR_CLASS_ID],
-                conf=BASE_TRACK_CONF,
-                iou=TRACK_IOU,
-                verbose=False,
-            )
-
-            person_boxes = []
-            chair_boxes = []
-
-            if results and results[0].boxes is not None and len(results[0].boxes) > 0:
-                boxes = results[0].boxes
-                cls_list = boxes.cls.int().tolist()
-                xyxy_list = boxes.xyxy.int().tolist()
-                conf_list = boxes.conf.tolist()
-                id_list = boxes.id.int().tolist() if boxes.id is not None else [None] * len(cls_list)
-
-                for cls_id, box, track_id, score in zip(cls_list, xyxy_list, id_list, conf_list):
-                    x1, y1, x2, y2 = box
-
-                    # 類別 0：人員 -> 算人數並畫框
-                    if cls_id == PERSON_CLASS_ID and score >= PERSON_CONF:
-                        person_boxes.append((x1, y1, x2, y2))
-                        if track_id is not None:
-                            seen_ids.add(track_id)
-                            p_label = f"P#{track_id} ({score:.2f})"
-                        else:
-                            p_label = f"Person ({score:.2f})"
-
-                        cv2.rectangle(annotated, (x1, y1), (x2, y2), (255, 180, 0), 2)
-                        cv2.putText(
-                            annotated,
-                            p_label,
-                            (x1, max(y1 - 8, 20)),
-                            cv2.FONT_HERSHEY_SIMPLEX,
-                            0.55,
-                            (255, 220, 100),
-                            2,
-                        )
-
-                    # 類別 56：椅子 -> 收集並把所有偵測到的椅子框起來
-                    elif cls_id == CHAIR_CLASS_ID and score >= CHAIR_CONF:
-                        chair_boxes.append((x1, y1, x2, y2))
-
-            # 將偵測到的椅子框畫出來（若處於 FIXED 模式，用較細的粉紫色框標示偵測到的椅子，避免與座位狀態框混淆）
-            has_fixed = len(fixed_seats) > 0
-            for c_idx, (cx1, cy1, cx2, cy2) in enumerate(chair_boxes, start=1):
-                det_color = (200, 120, 255) if has_fixed else (0, 255, 0)
-                det_thick = 1 if has_fixed else 2
-                cv2.rectangle(annotated, (cx1, cy1), (cx2, cy2), det_color, det_thick)
-                if has_fixed:
-                    cv2.putText(
-                        annotated,
-                        f"Chair {c_idx} ({score:.2f})" if False else f"Chair {c_idx}",
-                        (cx1, min(cy2 + 16, annotated.shape[0] - 6)),
-                        cv2.FONT_HERSHEY_SIMPLEX,
-                        0.48,
-                        det_color,
-                        1,
-                    )
-
-            people_count = len(person_boxes)
-            open_count = 0
-            away_count = 0
-            busy_count = 0
-
-            target_seats = fixed_seats if has_fixed else chair_boxes
-            occ_memory = seat_last_occupied if has_fixed else chair_last_occupied
-            seat_prefix = "Seat" if has_fixed else "Chair"
-
-            total_seats = len(target_seats)
-            for idx, s_box in enumerate(target_seats, start=1):
-                x1, y1, x2, y2 = s_box
-                has_person = any(is_person_on_seat(p_box, s_box) for p_box in person_boxes)
-
-                if has_person:
-                    occ_memory[idx] = now
-                    busy_count += 1
-                    color = (0, 180, 255)  # 橘色：有人坐
-                    label = f"{seat_prefix} {idx}: BUSY"
-                else:
-                    last_occ = occ_memory.get(idx)
-                    elapsed_empty = (now - last_occ) if last_occ is not None else AWAY_GRACE_SEC + 1
-
-                    if elapsed_empty < AWAY_GRACE_SEC:
-                        away_count += 1
-                        color = (0, 255, 255)  # 黃色：短暫離開/取餐緩衝
-                        rem = int(AWAY_GRACE_SEC - elapsed_empty) + 1
-                        label = f"{seat_prefix} {idx}: AWAY ({rem}s)"
-                    else:
-                        open_count += 1
-                        color = (0, 255, 0)  # 綠色：可入座空位
-                        label = f"{seat_prefix} {idx}: OPEN"
-
-                cv2.rectangle(annotated, (x1, y1), (x2, y2), color, 2)
-                cv2.putText(
-                    annotated,
-                    label,
-                    (x1, max(y1 - 6, 18)),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.55,
-                    color,
-                    2,
-                )
-
-            update_virtual_climate(people_count, now, dt)
-            last_panel = draw_virtual_panel(people_count, open_count, busy_count, away_count)
-
-            mode_tag = "FIXED" if has_fixed else "AUTO"
-            cv2.putText(
-                annotated,
-                f"[{mode_tag}] OPEN: {open_count}/{total_seats} | BUSY: {busy_count} | AWAY: {away_count}",
-                (12, 30),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.65,
-                (0, 255, 0) if open_count > 0 else (0, 0, 255),
-                2,
-            )
-            cv2.putText(
-                annotated,
-                f"People:{people_count} Chairs:{len(chair_boxes)} | Target:{panel_state['target_temp']:.1f}C",
-                (12, 56),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.52,
-                (255, 255, 255),
-                2,
-            )
-
-            last_display = annotated.copy()
-
-        if last_display is not None:
-            show_frame = last_display.copy()
+            display = last_display
             if paused:
-                cv2.putText(
-                    show_frame,
-                    "PAUSED (Press 'p' to resume)",
-                    (15, 88),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.8,
-                    (0, 0, 255),
-                    2,
-                )
-            cv2.imshow("Seat Finder ('s': seats, 'p': pause, 'q': quit)", show_frame)
-
-        cv2.imshow(panel_win, last_panel)
-
-        key = cv2.waitKey(1) & 0xFF
-        if key == ord("q"):
-            break
-        elif key == ord("p"):
-            paused = not paused
-        elif key == ord("s") and last_raw_frame is not None:
-            fixed_seats = select_seats_interactive(last_raw_frame)
-            seat_last_occupied.clear()
-
-    cap.release()
-    cv2.destroyAllWindows()
+                display = display.copy()
+                draw_label(display, "PAUSED", display.shape[1] - 80, 26, (0, 200, 255))
+            if show_climate:
+                panel = draw_virtual_panel(people_count, counts["OPEN"], counts["BUSY"], counts["AWAY"])
+                height = max(display.shape[0], panel.shape[0])
+                canvas = np.full((height, display.shape[1] + panel.shape[1], 3), 28, dtype=np.uint8)
+                canvas[:display.shape[0], :display.shape[1]] = display
+                canvas[:panel.shape[0], display.shape[1]:] = panel
+                display = canvas
+            cv2.imshow(window, display)
+            key = cv2.waitKey(20 if paused else 1) & 0xFF
+            if key == ord("q"):
+                break
+            if key == ord("p"):
+                paused = not paused
+                prev_tick = time.monotonic()
+            elif key == ord("v"):
+                show_climate = not show_climate
+            elif key == ord("s"):
+                edit_started = time.monotonic()
+                updated = select_seats_interactive(frame)
+                prev_tick += time.monotonic() - edit_started
+                if updated != fixed_seats:
+                    fixed_seats = updated
+                    tracker = SeatTracker(fixed_seats)
+    finally:
+        cap.release()
+        cv2.destroyAllWindows()
 
 
 if __name__ == "__main__":
