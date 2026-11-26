@@ -1,0 +1,5 @@
+ultralytics>=8.3.0,<9
+opencv-python>=4.6
+numpy
+scipy>=1.5
+lap>=0.5.12
