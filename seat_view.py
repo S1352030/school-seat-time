@@ -10,7 +10,7 @@ import numpy as np
 from seat_tracking import AWAY_GRACE_SEC
 
 
-SUMMARY_HEIGHT = 60
+SUMMARY_HEIGHT = 84
 BTN_MODE = (20, 235, 175, 280)
 BTN_TEMP_DOWN = (190, 235, 270, 280)
 BTN_TEMP_UP = (285, 235, 365, 280)
@@ -186,8 +186,9 @@ def draw_fall_alert_banner(frame, alert_text: str):
     )
 
 
-def draw_virtual_panel(climate, people_count: int, counts: Counter, fall_status: str):
-    panel = np.zeros((320, 385, 3), dtype=np.uint8)
+def draw_virtual_panel(climate, people_count: int, counts: Counter, fall_status: str, tracker=None):
+    tables = tracker.tables if tracker is not None else {}
+    panel = np.zeros((320 + 24 * len(tables), 385, 3), dtype=np.uint8)
     is_alert = "ALERT" in fall_status
     flash_on = int(time.time() * 6) % 2 == 0
     panel[:] = (20, 20, 140) if (is_alert and flash_on) else (28, 30, 34)
@@ -213,7 +214,7 @@ def draw_virtual_panel(climate, people_count: int, counts: Counter, fall_status:
     )
     cv2.putText(
         panel,
-        f"People: {people_count} | OPEN: {counts['OPEN']} | "
+        f"People: {people_count} | Seats open: {counts['OPEN']} | "
         f"BUSY: {counts['BUSY']} | AWAY: {counts['AWAY']}",
         (20, 102),
         cv2.FONT_HERSHEY_SIMPLEX,
@@ -269,6 +270,8 @@ def draw_virtual_panel(climate, people_count: int, counts: Counter, fall_status:
             2,
         )
 
+    for y, (table_id, table) in enumerate(tables.items()):
+        draw_label(panel, table_label(table_id, table), 20, 318 + 24 * y, table_color(table))
     return panel
 
 
@@ -291,12 +294,45 @@ def draw_seats(frame, tracker, now):
     return counts
 
 
-def draw_seat_summary(frame, tracker, counts, chair_count):
+def table_color(table):
+    return {
+        "READY": (80, 255, 100),
+        "IN USE": (0, 180, 255),
+        "HELD": (0, 230, 255),
+        "CLEARING": (0, 230, 255),
+        "CHECK": (110, 145, 255),
+    }[table.status]
+
+
+def table_label(table_id, table):
+    return f"T{table_id} {table.status} | {table.observation}"
+
+
+def draw_tables(frame, tracker):
+    for table_id, table in tracker.tables.items():
+        x1, y1, x2, y2 = table.box
+        color = table_color(table)
+        cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
+        draw_label(frame, table_label(table_id, table), x1, y1 - 5, color)
+
+
+def draw_seat_summary(frame, tracker, counts, chair_count, table_notice=None):
     # 狀態列在影像上方，與影像內的冷氣框保留各自的空間。
     display = cv2.copyMakeBorder(frame, SUMMARY_HEIGHT, 0, 0, 0, cv2.BORDER_CONSTANT, value=(20, 24, 30))
     mode = "FIXED" if tracker.fixed else "AUTO"
     cv2.putText(display, f"[{mode}] Seats: {len(tracker.seats)} | Chairs: {chair_count}",
                 (12, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 1, cv2.LINE_AA)
-    cv2.putText(display, f"OPEN: {counts['OPEN']}  BUSY: {counts['BUSY']}  AWAY: {counts['AWAY']}",
+    cv2.putText(display, f"Seat timers | OPEN: {counts['OPEN']}  BUSY: {counts['BUSY']}  AWAY: {counts['AWAY']}",
                 (12, 48), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (215, 230, 230), 1, cv2.LINE_AA)
+    if table_notice is None:
+        table_notice = "Tables: calibration required (S)"
+        if tracker.tables:
+            ready = sum(table.ready for table in tracker.tables.values())
+            table_notice = f"Tables ready: {ready}/{len(tracker.tables)} | R: manual release"
+    draw_table_notice(display, table_notice)
     return display
+
+
+def draw_table_notice(display, notice):
+    cv2.rectangle(display, (0, 54), (display.shape[1], SUMMARY_HEIGHT - 1), (20, 24, 30), -1)
+    cv2.putText(display, notice, (12, 73), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (145, 255, 175), 1, cv2.LINE_AA)
