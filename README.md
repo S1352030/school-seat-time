@@ -2,6 +2,15 @@
 
 `seat_finder.py` 使用同一支攝影機顯示餐廳人數、座位計時、整桌帶位狀態、虛擬冷氣與跌倒警示。
 
+## 下載模型權重
+
+`git clone` 後，請前往本專案的 [GitHub Releases](https://github.com/S1352030/school-seat-time/releases) 下載自訓模型權重並放到對應位置：
+
+- `fall_classifier.pth`：放到專案根目錄（`school-seat-time/`）
+- `best.pt`：放到 `face_mosaic/` 資料夾內（人臉馬賽克功能用）
+
+> `yolo11s.pt` 為 Ultralytics 官方預訓練模型，第一次執行程式時會自動下載，不需手動取得。
+
 ## 啟動
 
 在 `school-seat-time` 資料夾開啟 PowerShell。第一次使用時，以 Python 3.10 以上版本建立環境並安裝套件。
@@ -85,8 +94,7 @@ python -m venv .venv
 
 ## 模型與資料來源
 
-- `yolo11s.pt` 是專案內附的 Ultralytics YOLO11s 官方預訓練權重，供座位計時、人物追蹤與跌倒辨識使用。
-- `yolov8n.pt` 是基於 COCO 資料集訓練的 Ultralytics YOLOv8n 官方預訓練權重，供椅子偵測使用。跌倒辨識找不到 `yolo11s.pt` 時也會改用此權重。
+- `yolo11s.pt` Ultralytics YOLO11s 官方預訓練權重，供座位計時、人物追蹤與跌倒辨識使用。
 - `fall_classifier.pth` 是團隊在 Google Colab 自行訓練的 ResNet-18 跌倒分類權重。
 
 YOLO 權重由 Ultralytics 提供，使用時請遵循相應的授權條款。訓練與測試用的公開樣本依各自來源的使用規範使用。本專案主要用於課程實作與技術展示。
