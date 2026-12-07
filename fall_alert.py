@@ -73,7 +73,7 @@ def main():
         raise FileNotFoundError(f"找不到權重檔: {pth_path}")
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    yolo_weights = yolo11_path if os.path.exists(yolo11_path) else "yolov8n.pt"
+    yolo_weights = yolo11_path if os.path.exists(yolo11_path) else "yolo11s.pt"
     print(f"使用裝置: {device} | YOLO 權重: {os.path.basename(yolo_weights)}")
 
     yolo = YOLO(yolo_weights)
