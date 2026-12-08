@@ -6,10 +6,10 @@
 
 `git clone` 後，請前往本專案的 [GitHub Releases](https://github.com/S1352030/school-seat-time/releases) 下載自訓模型權重並放到對應位置：
 
-- `fall_classifier.pth`：放到專案根目錄（`school-seat-time/`）
+- `fall_classifier.pth`：使用 `--fall-method legacy` 或單獨執行 `fall_alert.py` 時放到專案根目錄（`school-seat-time/`）
 - `best.pt`：放到 `face_mosaic/` 資料夾內（人臉馬賽克功能用）
 
-> `yolo11s.pt` 為 Ultralytics 官方預訓練模型，第一次執行程式時會自動下載，不需手動取得。
+> `yolo11s.pt` 和 `yolo11s-pose.pt` 為 Ultralytics 官方預訓練權重，首次使用且本機缺少檔案時會自動下載。
 
 ## 啟動
 
@@ -79,6 +79,15 @@ python -m venv .venv
 
 ## 跌倒辨識與通報
 
+`seat_finder.py` 預設用 `yolo11s-pose.pt` 取得肩、髖關鍵點，計算軀幹與畫面垂直方向的夾角。它沿用人物追蹤 ID，確認同一人由直立快速轉為傾斜、髖部同時下移，且傾斜持續後才顯示跌倒警示。肩或髖的關鍵點品質不足時，該人物會顯示 `Pose unavailable`。
+
+可用同一支固定幀率影片比較兩種方法的漏報、誤報與出現警示的時間：
+
+```powershell
+.\.venv\Scripts\python.exe seat_finder.py --video clips\trial.mp4
+.\.venv\Scripts\python.exe seat_finder.py --video clips\trial.mp4 --fall-method legacy
+```
+
 `fall_alert.py` 使用攝影機偵測、裁切並追蹤人物，再以跌倒分類模型搭配人物框比例與位移變化判定跌倒。觸發時會在終端機輸出時間、判定結果、信心度與估計傾角。按 `q` 離開。
 
 安裝上述套件後，在同一資料夾執行以下指令。
@@ -95,6 +104,7 @@ python -m venv .venv
 ## 模型與資料來源
 
 - `yolo11s.pt` Ultralytics YOLO11s 官方預訓練權重，供座位計時、人物追蹤與跌倒辨識使用。
+- `yolo11s-pose.pt` Ultralytics YOLO11s Pose 官方預訓練權重，供骨架跌倒辨識使用。
 - `fall_classifier.pth` 是團隊在 Google Colab 自行訓練的 ResNet-18 跌倒分類權重。
 
 YOLO 權重由 Ultralytics 提供，使用時請遵循相應的授權條款。訓練與測試用的公開樣本依各自來源的使用規範使用。本專案主要用於課程實作與技術展示。

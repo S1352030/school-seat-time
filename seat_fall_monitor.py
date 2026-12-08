@@ -60,8 +60,19 @@ def trigger_fall_alert(event_type: str, score: float, angle_deg: float):
         pass
 
 
-class FallMonitor:
+class FallAlertNotifier:
+    def __init__(self):
+        self._last_alert_time = 0.0
+
+    def notify_if_due(self, alert, now: float):
+        if now - self._last_alert_time > FALL_ALERT_COOLDOWN:
+            trigger_fall_alert(*alert)
+            self._last_alert_time = now
+
+
+class FallMonitor(FallAlertNotifier):
     def __init__(self, weights_path: Path, device: torch.device):
+        super().__init__()
         self._classifier, classes = load_fall_classifier(weights_path, device)
         self._fall_class_indices = [idx for idx, name in enumerate(classes) if "fall" in name.lower()]
         self._device = device
@@ -74,10 +85,14 @@ class FallMonitor:
         self._next_id = 1
         self._frame_alert = None
         self._fall_streak = 0
-        self._last_alert_time = 0.0
 
-    def start_frame(self):
+    def start_frame(self, frame=None, now=None, tracked_people=None):
         self._frame_alert = None
+
+    def interrupt(self):
+        self._tracks.clear()
+        self._frame_alert = None
+        self._fall_streak = 0
 
     def assess_person(self, frame, box, track_id, confidence):
         color = (255, 180, 0)
@@ -123,8 +138,3 @@ class FallMonitor:
         if self._fall_streak >= FALL_CONFIRM_FRAMES:
             return self._frame_alert
         return None
-
-    def notify_if_due(self, alert, now: float):
-        if now - self._last_alert_time > FALL_ALERT_COOLDOWN:
-            trigger_fall_alert(*alert)
-            self._last_alert_time = now
