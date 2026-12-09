@@ -85,27 +85,34 @@ class PoseFallMonitor(FallAlertNotifier):
         self._frame_alert = None
         self._observations = {}
         visible_tracks = {}
-        if tracked_people:
-            result = self._model.predict(frame, device=self._device, conf=0.35, verbose=False)[0]
-            if result.boxes is not None and result.keypoints is not None:
-                pose_boxes = result.boxes.xyxy.tolist()
-                keypoints = result.keypoints.data.cpu().numpy()
-                track_ids = list(tracked_people)
-                scores = [
-                    [self._match_score(box, pose_box) for pose_box in pose_boxes]
-                    for box in tracked_people.values()
-                ]
-                for person_idx, pose_idx in best_pairs(scores):
-                    pose = measure_torso(keypoints[pose_idx])
-                    if pose is None:
-                        continue
-                    track_id = track_ids[person_idx]
-                    track = self._tracks.get(track_id)
-                    if track is None or not 0 < now - track.last_seen <= MAX_POSE_GAP_SEC:
-                        track = PoseTrack(now)
-                    visible_tracks[track_id] = track
-                    self._observations[track_id] = (pose, track.observe(pose, now))
+        for track_id, (_, keypoints) in self.match_detections(frame, tracked_people).items():
+            pose = measure_torso(keypoints)
+            if pose is None:
+                continue
+            track = self._tracks.get(track_id)
+            if track is None or not 0 < now - track.last_seen <= MAX_POSE_GAP_SEC:
+                track = PoseTrack(now)
+            visible_tracks[track_id] = track
+            self._observations[track_id] = (pose, track.observe(pose, now))
         self._tracks = visible_tracks
+
+    def match_detections(self, frame, tracked_people):
+        if not tracked_people:
+            return {}
+        result = self._model.predict(frame, device=self._device, conf=0.35, verbose=False)[0]
+        if result.boxes is None or result.keypoints is None:
+            return {}
+        pose_boxes = result.boxes.xyxy.tolist()
+        keypoints = result.keypoints.data.cpu().numpy()
+        track_ids = list(tracked_people)
+        scores = [
+            [self._match_score(box, pose_box) for pose_box in pose_boxes]
+            for box in tracked_people.values()
+        ]
+        return {
+            track_ids[person_idx]: (pose_boxes[pose_idx], keypoints[pose_idx])
+            for person_idx, pose_idx in best_pairs(scores)
+        }
 
     @staticmethod
     def _match_score(box, pose_box):

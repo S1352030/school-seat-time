@@ -51,7 +51,7 @@ def classify_fall_direction(box_history: deque, fall_prob: float, alert_angle_de
     return None, 0.0, curr_angle_deg
 
 
-def trigger_fall_alert(event_type: str, score: float, angle_deg: float):
+def trigger_fall_alert(event_type: str, score: float, angle_deg: float | None):
     trigger_alert(event_type, score, angle_deg)
     try:
         import winsound

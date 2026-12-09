@@ -10,9 +10,10 @@ from PIL import Image
 from ultralytics import YOLO
 
 
-def trigger_alert(event_type: str, score: float, angle_deg: float):
+def trigger_alert(event_type: str, score: float, angle_deg: float | None):
     ts = time.strftime("%Y-%m-%d %H:%M:%S")
-    print(f"[🚨 跌倒通報] {ts} | 狀態: {event_type} | 信心度: {score:.2f} | 傾角: {angle_deg:.1f}°")
+    angle = f"{angle_deg:.1f}°" if angle_deg is not None else "未入鏡"
+    print(f"[🚨 跌倒通報] {ts} | 狀態: {event_type} | 信心度: {score:.2f} | 傾角: {angle}")
 
 
 def load_model(weights_path: str, device: torch.device):

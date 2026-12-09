@@ -13,8 +13,10 @@ import torch
 from ultralytics import YOLO
 
 from climate_control import ClimateControl
+from pose_cog_classifier import PoseCoGClassifier
 from seat_calibration import SEATS_FILE, load_calibration, select_seats_interactive
 from seat_fall_monitor import FallMonitor
+from seat_fusion_fall import FusionFallMonitor
 from seat_pose_fall import PoseFallMonitor
 from seat_tracking import MAX_FRAME_GAP_SEC, best_pairs, intersection_area
 from seat_view import (
@@ -36,6 +38,7 @@ PROJECT_DIR = Path(__file__).resolve().parent
 LEGACY_DIR = PROJECT_DIR / "整合版"
 MODEL_PATH = PROJECT_DIR / "yolo11s.pt"
 POSE_MODEL_PATH = PROJECT_DIR / "yolo11s-pose.pt"
+MODEL2_WEIGHTS_PATH = PROJECT_DIR / "model2" / "pose_cog_fall_classifier.pth"
 FALL_WEIGHTS_PATH = PROJECT_DIR / "fall_classifier.pth"
 
 IMG_SIZE = 640
@@ -357,8 +360,10 @@ def main():
     parser.add_argument("--seats", type=Path, default=prefer_legacy_file(SEATS_FILE), help="Calibration JSON path.")
     parser.add_argument("--table-log", type=Path, help="Write table state changes to a new JSONL file.")
     parser.add_argument("--headless", action="store_true", help="Replay a video without opening GUI windows.")
-    parser.add_argument("--fall-method", choices=("pose", "legacy"), default="pose",
-                        help="Use skeleton motion (default) or the previous image classifier.")
+    parser.add_argument("--fall-method", choices=("fusion", "pose", "legacy"), default="fusion",
+                        help="Use model2 with temporal pose confirmation (default), skeleton rules or ResNet-18.")
+    parser.add_argument("--model2-weights", type=Path, default=MODEL2_WEIGHTS_PATH,
+                        help="Path to the fusion classifier weights.")
     args = parser.parse_args()
     if args.headless and args.video is None:
         parser.error("--headless requires --video")
@@ -366,10 +371,16 @@ def main():
     print(f"啟動中... 運算裝置: {device}")
 
     model = YOLO(prefer_legacy_file(MODEL_PATH))
-    if args.fall_method == "pose":
-        fall_monitor = PoseFallMonitor(YOLO(prefer_legacy_file(POSE_MODEL_PATH)), device)
-    else:
+    if args.fall_method == "legacy":
         fall_monitor = FallMonitor(prefer_legacy_file(FALL_WEIGHTS_PATH), device)
+    else:
+        pose_model = YOLO(prefer_legacy_file(POSE_MODEL_PATH))
+        if args.fall_method == "fusion" and args.model2_weights.is_file():
+            fall_monitor = FusionFallMonitor(pose_model, PoseCoGClassifier(args.model2_weights, device), device)
+        else:
+            if args.fall_method == "fusion":
+                print(f"[警告] 找不到 model2 權重 {args.model2_weights}，本次使用骨架規則。")
+            fall_monitor = PoseFallMonitor(pose_model, device)
     log = args.table_log.open("x", encoding="utf-8") if args.table_log else nullcontext()
     with log as table_log:
         run_camera(model, fall_monitor, args.seats, video=args.video, headless=args.headless, table_log=table_log)
