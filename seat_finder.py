@@ -15,6 +15,7 @@ from ultralytics import YOLO
 from climate_control import ClimateControl
 from seat_calibration import SEATS_FILE, load_calibration, select_seats_interactive
 from seat_fall_monitor import FallMonitor
+from seat_pose_fall import PoseFallMonitor
 from seat_tracking import MAX_FRAME_GAP_SEC, best_pairs, intersection_area
 from seat_view import (
     SUMMARY_HEIGHT,
@@ -34,6 +35,7 @@ from seat_view import (
 PROJECT_DIR = Path(__file__).resolve().parent
 LEGACY_DIR = PROJECT_DIR / "整合版"
 MODEL_PATH = PROJECT_DIR / "yolo11s.pt"
+POSE_MODEL_PATH = PROJECT_DIR / "yolo11s-pose.pt"
 FALL_WEIGHTS_PATH = PROJECT_DIR / "fall_classifier.pth"
 
 IMG_SIZE = 640
@@ -64,7 +66,7 @@ def read_boxes(boxes, frame):
 
 def annotate_frame(frame, boxes, tracker, now, person_style=None, *, raw_boxes=None,
                    person_class=0, chair_class=56, dish_classes=None, table_geometry_valid=True,
-                   observations_valid=True):
+                   observations_valid=True, fall_monitor=None, source_time=None):
     """更新座位狀態，回傳畫面、人數與各座位狀態數量。"""
     annotated = frame.copy()
     dish_classes = dish_classes or {}
@@ -72,6 +74,9 @@ def annotate_frame(frame, boxes, tracker, now, person_style=None, *, raw_boxes=N
         track_id: box for cls, box, confidence, track_id in read_boxes(boxes, frame)
         if cls == person_class and confidence >= PERSON_CONF and track_id is not None
     }
+    if fall_monitor is not None:
+        fall_monitor.start_frame(frame, source_time if source_time is not None else now, tracked_people)
+        person_style = fall_monitor.assess_person
     observations = raw_boxes if raw_boxes is not None else boxes
     people = []
     chairs = []
@@ -221,6 +226,7 @@ def run_camera(model, fall_monitor, seats_file, *, video=None, headless=False, t
                     if signal_lost_at is None:
                         signal_lost_at = tick
                         tracker.interrupt_tables()
+                        fall_monitor.interrupt()
                         last_panel = draw_virtual_panel(climate, people_count, counts, fall_status, tracker)
                         log_table_changes(table_log, tracker, previous_tables, tick - start_time)
                         prev_time = None
@@ -244,9 +250,8 @@ def run_camera(model, fall_monitor, seats_file, *, video=None, headless=False, t
                         box[2] <= width and box[3] <= height for box in calibration.tables.values()
                     )
                     boxes = detector.track(frame, tables_enabled=bool(tracker.tables) and valid_geometry)
-                    fall_monitor.start_frame()
                     last_display, people_count, counts = annotate_frame(
-                        frame, boxes, tracker, seat_now, fall_monitor.assess_person,
+                        frame, boxes, tracker, seat_now, fall_monitor=fall_monitor, source_time=source_time,
                         raw_boxes=detector.raw_boxes, person_class=detector.person_class,
                         chair_class=detector.chair_class, dish_classes=detector.dish_classes,
                         table_geometry_valid=valid_geometry,
@@ -314,6 +319,7 @@ def run_camera(model, fall_monitor, seats_file, *, video=None, headless=False, t
             if key in (ord("p"), ord("P")):
                 paused = not paused
                 tracker.interrupt_tables()
+                fall_monitor.interrupt()
                 last_panel = draw_virtual_panel(climate, people_count, counts, fall_status, tracker)
                 log_table_changes(table_log, tracker, previous_tables, source_time)
                 prev_time = None
@@ -325,6 +331,7 @@ def run_camera(model, fall_monitor, seats_file, *, video=None, headless=False, t
                     cv2.destroyWindow(PANEL_WINDOW)
             elif key in (ord("s"), ord("S")) and frame is not None and signal_lost_at is None:
                 tracker.interrupt_tables()
+                fall_monitor.interrupt()
                 prev_time = None
                 updated = select_seats_interactive(frame, seats_file)
                 if updated != calibration:
@@ -350,6 +357,8 @@ def main():
     parser.add_argument("--seats", type=Path, default=prefer_legacy_file(SEATS_FILE), help="Calibration JSON path.")
     parser.add_argument("--table-log", type=Path, help="Write table state changes to a new JSONL file.")
     parser.add_argument("--headless", action="store_true", help="Replay a video without opening GUI windows.")
+    parser.add_argument("--fall-method", choices=("pose", "legacy"), default="pose",
+                        help="Use skeleton motion (default) or the previous image classifier.")
     args = parser.parse_args()
     if args.headless and args.video is None:
         parser.error("--headless requires --video")
@@ -357,7 +366,10 @@ def main():
     print(f"啟動中... 運算裝置: {device}")
 
     model = YOLO(prefer_legacy_file(MODEL_PATH))
-    fall_monitor = FallMonitor(prefer_legacy_file(FALL_WEIGHTS_PATH), device)
+    if args.fall_method == "pose":
+        fall_monitor = PoseFallMonitor(YOLO(prefer_legacy_file(POSE_MODEL_PATH)), device)
+    else:
+        fall_monitor = FallMonitor(prefer_legacy_file(FALL_WEIGHTS_PATH), device)
     log = args.table_log.open("x", encoding="utf-8") if args.table_log else nullcontext()
     with log as table_log:
         run_camera(model, fall_monitor, args.seats, video=args.video, headless=args.headless, table_log=table_log)
