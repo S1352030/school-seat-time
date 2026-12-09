@@ -1,11 +1,22 @@
 import unittest
+from types import SimpleNamespace
+
+import numpy as np
+import torch
 
 from seat_fusion_fall import FusionFallMonitor
-from test_seat_pose_fall import skeleton
 
 
 UPRIGHT_BOX = (10, 15, 105, 180)
 FALL_BOX = (0, 100, 120, 170)
+
+
+def skeleton(shoulder, hip):
+    points = np.zeros((17, 3), dtype=np.float32)
+    for pair, (x, y) in zip(((5, 6), (11, 12)), (shoulder, hip)):
+        for index, offset in zip(pair, (-5, 5)):
+            points[index] = (x + offset, y, 0.9)
+    return points
 
 
 class FusionFallTests(unittest.TestCase):
@@ -63,3 +74,29 @@ class FusionFallTests(unittest.TestCase):
         self.observe(0, 7, 0.95, FALL_BOX, self.fallen)
         _, alert = self.observe(0.2, 7, 0.95, FALL_BOX, self.fallen)
         self.assertEqual(alert, ("P#7 Fall", 0.95, None))
+
+    def test_frame_matches_reordered_pose_detections_to_person_ids(self):
+        other_box = (160, 15, 255, 180)
+        other = skeleton((210, 35), (210, 85))
+        predictions = [
+            SimpleNamespace(
+                boxes=SimpleNamespace(xyxy=torch.tensor(boxes)),
+                keypoints=SimpleNamespace(data=torch.from_numpy(np.stack(points))),
+            )
+            for boxes, points in (
+                ([FALL_BOX, other_box], [self.fallen, other]),
+                ([other_box, FALL_BOX], [other, self.fallen]),
+            )
+        ]
+        model = SimpleNamespace(predict=lambda *args, **kwargs: [predictions.pop(0)])
+        classifier = SimpleNamespace(predict=lambda frame, detections: {
+            track_id: 0.95 if box[0] < 100 else 0.1 for track_id, (box, _) in detections.items()
+        })
+        monitor = FusionFallMonitor(model, classifier, "cpu")
+        tracks = {7: FALL_BOX, 8: other_box}
+        for now in (0.0, 0.15):
+            monitor.start_frame(None, now, tracks)
+        monitor.assess_person(None, other_box, 8, 0.9)
+        self.assertIsNone(monitor.finish_frame())
+        monitor.assess_person(None, FALL_BOX, 7, 0.9)
+        self.assertEqual(monitor.finish_frame()[0], "P#7 Fall")

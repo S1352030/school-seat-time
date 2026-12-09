@@ -4,12 +4,7 @@
 
 ## 下載模型權重
 
-`git clone` 後，請前往本專案的 [GitHub Releases](https://github.com/S1352030/school-seat-time/releases) 下載自訓模型權重並放到對應位置：
-
-- `fall_classifier.pth`：使用 `--fall-method legacy` 或單獨執行 `fall_alert.py` 時放到專案根目錄（`school-seat-time/`）
-- `best.pt`：放到 `face_mosaic/` 資料夾內（人臉馬賽克功能用）
-
-融合模式使用 `fall-training` 分支的 `model2/pose_cog_fall_classifier.pth`。可用下列方式從分支取出權重，並保留既有檔案。
+跌倒偵測需要 `fall-training` 分支的 `model2/pose_cog_fall_classifier.pth`。首次設定時，在專案根目錄執行以下指令取得權重。
 
 ```powershell
 git fetch origin fall-training
@@ -17,6 +12,8 @@ python -c "from pathlib import Path; import subprocess; data = subprocess.check_
 ```
 
 > `yolo11s.pt` 和 `yolo11s-pose.pt` 為 Ultralytics 官方預訓練權重，首次使用且本機缺少檔案時會自動下載。
+
+若要使用獨立的人臉馬賽克功能，請從本專案的 [GitHub Releases](https://github.com/S1352030/school-seat-time/releases) 取得 `best.pt`，放到 `face_mosaic/`。
 
 ## 啟動
 
@@ -86,23 +83,9 @@ python -m venv .venv
 
 ## 跌倒辨識與通報
 
-`seat_finder.py` 預設使用融合模式。`yolo11s-pose.pt` 取得骨架後，`model2` 根據人物影像和骨架特徵找出疑似跌倒。程式沿用既有的人物追蹤 ID，用軀幹傾角、人物框寬高比和短時間內的髖部下移，確認低姿勢是否持續。髖部快速下移、人物框變寬且分類分數高時，也能偵測畫面中傾角較小的跌倒。疑似時畫面標記 `Possible fall`，確認時顯示跌倒警示。
+`yolo11s-pose.pt` 取得骨架後，`model2` 根據人物影像和骨架特徵找出疑似跌倒。程式沿用既有的人物追蹤 ID，用軀幹傾角、人物框寬高比和短時間內的髖部下移，確認低姿勢是否持續。髖部快速下移、人物框變寬且分類分數高時，也能偵測畫面中傾角較小的跌倒。疑似時畫面標記 `Possible fall`，確認時顯示跌倒警示。
 
-缺少融合權重時，程式會提示並改用骨架規則。權重在其他位置時可用 `--model2-weights` 指定。可用同一支固定幀率影片比較融合模式、骨架規則和舊版的漏報、誤報與出現警示的時間。
-
-```powershell
-.\.venv\Scripts\python.exe seat_finder.py --video clips\trial.mp4
-.\.venv\Scripts\python.exe seat_finder.py --video clips\trial.mp4 --fall-method pose
-.\.venv\Scripts\python.exe seat_finder.py --video clips\trial.mp4 --fall-method legacy
-```
-
-`fall_alert.py` 使用攝影機偵測、裁切並追蹤人物，再以跌倒分類模型搭配人物框比例與位移變化判定跌倒。觸發時會在終端機輸出時間、判定結果、信心度與估計傾角。按 `q` 離開。
-
-安裝上述套件後，在同一資料夾執行以下指令。
-
-```powershell
-.\.venv\Scripts\python.exe fall_alert.py
-```
+融合權重預設讀取 `model2/pose_cog_fall_classifier.pth`。權重在其他位置時，可用 `--model2-weights` 指定。
 
 ## 其他偵測腳本
 
@@ -114,6 +97,5 @@ python -m venv .venv
 - `yolo11s.pt` Ultralytics YOLO11s 官方預訓練權重，供座位計時、人物追蹤與跌倒辨識使用。
 - `yolo11s-pose.pt` Ultralytics YOLO11s Pose 官方預訓練權重，供骨架跌倒辨識使用。
 - `model2/pose_cog_fall_classifier.pth` 來自團隊的 `fall-training` 分支，骨架與重心特徵編碼沿用 `fall-training-初始版本`。
-- `fall_classifier.pth` 是團隊在 Google Colab 自行訓練的 ResNet-18 跌倒分類權重。
 
 YOLO 權重由 Ultralytics 提供，使用時請遵循相應的授權條款。訓練與測試用的公開樣本依各自來源的使用規範使用。本專案主要用於課程實作與技術展示。

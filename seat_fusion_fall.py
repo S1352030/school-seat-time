@@ -1,11 +1,12 @@
 """Confirm model2's fall candidates with posture measured across frames."""
 
 import math
+import time
 from dataclasses import dataclass
 
 import numpy as np
 
-from seat_pose_fall import MAX_POSE_GAP_SEC, PoseFallMonitor
+from seat_tracking import best_pairs, intersection_area
 
 
 FALL_PROBABILITY = 0.50
@@ -15,6 +16,9 @@ SCORE_MEMORY_SECONDS = 0.18
 MOTION_WINDOW_SECONDS = 1.0
 FAST_DROP_SECONDS = 0.32
 FAST_DROP_PROBABILITY = 0.80
+MAX_POSE_GAP_SEC = 0.40
+POSE_MATCH_IOU = 0.30
+FALL_ALERT_COOLDOWN = 4.0
 
 
 def fraction(value, low, high):
@@ -89,13 +93,48 @@ class FusionTrack:
         return now - self.candidate_since >= CONFIRM_SECONDS
 
 
-class FusionFallMonitor(PoseFallMonitor):
+class FusionFallMonitor:
     def __init__(self, model, classifier, device):
-        super().__init__(model, device)
+        self._model = model
         self._classifier = classifier
+        self._device = str(device)
+        self._last_alert_time = 0.0
+        self.interrupt()
+
+    def interrupt(self):
+        self._tracks = {}
+        self._observations = {}
+        self._frame_alert = None
+
+    def _match_detections(self, frame, tracked_people):
+        if not tracked_people:
+            return {}
+        result = self._model.predict(frame, device=self._device, conf=0.35, verbose=False)[0]
+        if result.boxes is None or result.keypoints is None:
+            return {}
+        pose_boxes = result.boxes.xyxy.tolist()
+        keypoints = result.keypoints.data.cpu().numpy()
+        track_ids = list(tracked_people)
+        scores = [
+            [self._match_score(box, pose_box) for pose_box in pose_boxes]
+            for box in tracked_people.values()
+        ]
+        return {
+            track_ids[person_idx]: (pose_boxes[pose_idx], keypoints[pose_idx])
+            for person_idx, pose_idx in best_pairs(scores)
+        }
+
+    @staticmethod
+    def _match_score(box, pose_box):
+        overlap = intersection_area(box, pose_box)
+        if overlap == 0:
+            return 0.0
+        union = intersection_area(box, box) + intersection_area(pose_box, pose_box) - overlap
+        score = overlap / union
+        return score if score >= POSE_MATCH_IOU else 0.0
 
     def start_frame(self, frame, now, tracked_people):
-        detections = self.match_detections(frame, tracked_people)
+        detections = self._match_detections(frame, tracked_people)
         scores = self._classifier.predict(frame, detections) if detections else {}
         self.observe_detections(now, detections, scores)
 
@@ -134,3 +173,20 @@ class FusionFallMonitor(PoseFallMonitor):
         if score >= FALL_PROBABILITY:
             return (0, 200, 255), f"{label} | Possible fall"
         return (255, 180, 0), label
+
+    def finish_frame(self):
+        return self._frame_alert
+
+    def notify_if_due(self, alert, now):
+        if now - self._last_alert_time <= FALL_ALERT_COOLDOWN:
+            return
+        event_type, score, angle_deg = alert
+        timestamp = time.strftime("%Y-%m-%d %H:%M:%S")
+        angle = f"{angle_deg:.1f}°" if angle_deg is not None else "未入鏡"
+        print(f"[🚨 跌倒通報] {timestamp} | 狀態: {event_type} | 信心度: {score:.2f} | 傾角: {angle}")
+        self._last_alert_time = now
+        try:
+            import winsound
+            winsound.Beep(1200, 350)
+        except (ImportError, RuntimeError):
+            pass
