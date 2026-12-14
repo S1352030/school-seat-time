@@ -1,4 +1,6 @@
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from seat_tracking import SeatTracker
 
@@ -8,6 +10,14 @@ RIGHT = (75, 50, 155, 150)
 AT_LEFT = (25, 0, 75, 150)
 AT_RIGHT = (90, 0, 140, 150)
 IN_AISLE = (180, 0, 220, 150)
+MAIN_TABLE = (10, 155, 155, 210)
+NEXT_TABLE = (160, 155, 300, 210)
+THIRD_SEAT = (200, 50, 270, 150)
+BOWL = (25, 170, 50, 195)
+NEXT_BOWL = (220, 170, 245, 195)
+CLEANER = (25, 135, 65, 230)
+NEXT_CLEANER = (195, 135, 255, 230)
+OCCLUDER = (120, 145, 195, 220)
 
 
 class RestaurantSeatTests(unittest.TestCase):
@@ -80,6 +90,161 @@ class RestaurantSeatTests(unittest.TestCase):
         self.assertFalse(tracker.seats)
 
 
+class DiningTableTests(unittest.TestCase):
+    def setUp(self):
+        self.tracker = SeatTracker(
+            [LEFT, RIGHT, THIRD_SEAT], table_boxes={1: MAIN_TABLE, 2: NEXT_TABLE},
+            seat_tables=[1, 1, 2],
+        )
+        self.table = self.tracker.tables[1]
+
+    def observe(self, seconds, people=None, *, dishes=(), others=(), valid=True):
+        people = people or {}
+        self.tracker.update(
+            people, [], seconds, visible_people=[*people.values(), *others],
+            tableware=dishes, frame_valid=valid,
+        )
+
+    def seat_guests(self, people=None, *, dishes=()):
+        if people is None:
+            people = {7: AT_LEFT}
+        for seconds in range(5):
+            self.observe(seconds, people, dishes=dishes)
+
+    def start_cleaning(self):
+        self.seat_guests(dishes=[BOWL])
+        self.observe(5, dishes=[BOWL])
+        self.observe(6, dishes=[BOWL], others=[CLEANER])
+        self.observe(7, others=[CLEANER])
+
+    def test_unserved_guest_away_six_minutes_is_held_and_can_return(self):
+        self.seat_guests()
+        first_visit = self.table.visit
+        for seconds in range(5, 366):
+            self.observe(seconds)
+            self.assertFalse(self.table.ready)
+        self.assertEqual((self.table.status, self.table.observation), ("CHECK", "Clear"))
+        self.assertEqual(self.tracker.seats[1].status, "OPEN")
+        for seconds in range(366, 369):
+            self.observe(seconds, {8: AT_RIGHT})
+        self.assertEqual(self.table.status, "IN USE")
+        self.assertIs(self.table.visit, first_visit)
+        self.assertFalse(self.table.visit.served)
+
+    def test_served_then_cleared_only_releases_after_five_visible_seconds(self):
+        self.start_cleaning()
+        for seconds in range(8, 13):
+            self.observe(seconds)
+            self.assertEqual(self.table.status, "CLEARING")
+        self.observe(13)
+        self.assertEqual((self.table.status, self.table.observation), ("READY", "Clear"))
+        self.assertIsNone(self.table.visit)
+
+    def test_guest_at_same_table_prevents_release_even_after_dishes_disappear(self):
+        self.seat_guests({7: AT_LEFT, 8: AT_RIGHT}, dishes=[BOWL])
+        for seconds in range(5, 20):
+            self.observe(seconds, {8: AT_RIGHT}, others=[CLEANER] if seconds <= 7 else [])
+            self.assertEqual(self.table.status, "IN USE")
+            self.assertFalse(self.tracker.release_table(1))
+
+    def test_neighbor_cleaning_does_not_release_table_with_missing_bowl(self):
+        other_guest = (210, 0, 260, 150)
+        self.seat_guests({7: AT_LEFT, 8: other_guest}, dishes=[BOWL, NEXT_BOWL])
+        self.observe(5, dishes=[NEXT_BOWL])
+        self.observe(6, dishes=[NEXT_BOWL], others=[NEXT_CLEANER])
+        self.observe(7, others=[NEXT_CLEANER])
+        for seconds in range(8, 15):
+            self.observe(seconds)
+        self.assertEqual(self.table.status, "HELD")
+        self.assertTrue(self.tracker.tables[2].ready)
+
+    def test_ambiguous_dish_is_not_assigned_to_either_table(self):
+        self.seat_guests(dishes=[BOWL])
+        self.observe(5, dishes=[(140, 170, 175, 195)])
+        self.assertEqual(self.tracker.tableware_locations, [None])
+        self.assertEqual([table.observation for table in self.tracker.tables.values()],
+                         ["Uncertain", "Uncertain"])
+
+    def test_bowl_reappearance_cancels_clearance(self):
+        self.start_cleaning()
+        self.observe(8)
+        self.observe(9, dishes=[BOWL])
+        for seconds in range(10, 20):
+            self.observe(seconds)
+        self.assertEqual(self.table.status, "HELD")
+        self.assertIsNone(self.table.visit.clear_since)
+
+    def test_obstruction_gap_pause_or_missing_frame_interrupts_clearance(self):
+        for interruption in ("obstruction", "gap", "pause", "missing"):
+            with self.subTest(interruption=interruption):
+                self.setUp()
+                self.start_cleaning()
+                self.observe(8)
+                self.observe(9)
+                if interruption == "obstruction":
+                    self.observe(10, others=[OCCLUDER])
+                    self.assertEqual(self.table.observation, "Obscured")
+                elif interruption == "pause":
+                    self.tracker.interrupt_tables()
+                    self.assertFalse(self.tracker.release_table(1))
+                elif interruption == "missing":
+                    self.observe(10, valid=False)
+                    self.assertFalse(self.tracker.release_table(1))
+                else:
+                    self.observe(13)
+                for seconds in range(14 if interruption == "gap" else 11, 21):
+                    self.observe(seconds)
+                self.assertEqual(self.table.status, "HELD")
+                self.assertTrue(self.table.visit.served)
+                self.assertIsNone(self.table.visit.clear_since)
+
+    def test_untracked_return_cancels_clearance_and_blocks_manual_release(self):
+        self.start_cleaning()
+        self.observe(8)
+        self.observe(9, others=[AT_LEFT])
+        self.assertFalse(self.tracker.release_table(1))
+        for seconds in range(10, 18):
+            self.observe(seconds)
+        self.assertEqual(self.table.status, "HELD")
+
+    def test_manual_release_and_new_party_reset_served_evidence(self):
+        self.seat_guests(dishes=[BOWL])
+        self.observe(5, dishes=[BOWL])
+        self.assertFalse(self.tracker.release_table(1))
+        self.observe(6)
+        self.assertFalse(self.tracker.release_table(999))
+        self.assertTrue(self.tracker.release_table(1))
+        self.assertTrue(self.table.ready)
+        for seconds in range(7, 10):
+            self.observe(seconds, {11: AT_RIGHT})
+        self.assertEqual(self.table.status, "IN USE")
+        self.assertFalse(self.table.visit.served)
+        self.observe(10)
+        self.assertEqual(self.table.status, "HELD")
+
+
+class CalibrationTests(unittest.TestCase):
+    def test_legacy_calibration_loads_seats_and_accepts_table_upgrade(self):
+        from seat_calibration import load_calibration, save_calibration
+
+        with TemporaryDirectory(dir=Path(__file__).resolve().parent) as directory:
+            path = Path(directory) / "seats.json"
+            path.write_text("[[10,50,90,150],[75,50,155,150]]", encoding="utf-8")
+            calibration = load_calibration(path)
+            self.assertEqual(calibration.seats, [LEFT, RIGHT])
+            self.assertTrue(calibration.make_tracker().fixed)
+            self.assertFalse(calibration.make_tracker().tables)
+            calibration.frame_size = (320, 240)
+            calibration.tables[1] = MAIN_TABLE
+            calibration.seat_tables[0] = 1
+            self.assertFalse(calibration.make_tracker().tables)
+            calibration.seat_tables[1] = 1
+            save_calibration(calibration, path)
+            upgraded = load_calibration(path)
+            self.assertEqual(upgraded, calibration)
+            self.assertEqual(upgraded.make_tracker().tables[1].seat_ids, (1, 2))
+
+
 class RestaurantFrameTests(unittest.TestCase):
     def test_summary_counts_seated_and_standing_people_and_ignores_chairs(self):
         import numpy as np
@@ -106,6 +271,25 @@ class RestaurantFrameTests(unittest.TestCase):
         self.assertEqual((people, counts["AWAY"]), (1, 1))
         _, people, counts = annotate_frame(frame, None, tracker, 4)
         self.assertEqual((people, counts["AWAY"]), (0, 1))
+
+    def test_raw_tableware_with_no_tracking_id_reaches_calibrated_table(self):
+        import numpy as np
+        import torch
+        from ultralytics.engine.results import Boxes
+        from seat_finder import annotate_frame
+
+        frame = np.zeros((240, 320, 3), dtype=np.uint8)
+        tracker = SeatTracker([LEFT], table_boxes={1: MAIN_TABLE}, seat_tables=[1])
+        tracks = Boxes(torch.tensor([[*AT_LEFT, 7, 0.95, 10]]), frame.shape[:2])
+        raw = Boxes(torch.tensor([[*AT_LEFT, 0.95, 10], [*BOWL, 0.5, 99]]), frame.shape[:2])
+        for seconds in range(5):
+            _, people, counts = annotate_frame(
+                frame, tracks, tracker, seconds, raw_boxes=raw, person_class=10,
+                dish_classes={99: "bowl"},
+            )
+        table = tracker.tables[1]
+        self.assertEqual((people, counts["BUSY"], table.observation), (1, 1, "Dishes 1"))
+        self.assertTrue(table.visit.served)
 
 
 if __name__ == "__main__":
