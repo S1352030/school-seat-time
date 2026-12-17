@@ -4,12 +4,16 @@
 
 ## 下載模型權重
 
-`git clone` 後，請前往本專案的 [GitHub Releases](https://github.com/S1352030/school-seat-time/releases) 下載自訓模型權重並放到對應位置：
+跌倒偵測需要 `fall-training` 分支的 `model2/pose_cog_fall_classifier.pth`。首次設定時，在專案根目錄執行以下指令取得權重。
 
-- `fall_classifier.pth`：使用 `--fall-method legacy` 或單獨執行 `fall_alert.py` 時放到專案根目錄（`school-seat-time/`）
-- `best.pt`：放到 `face_mosaic/` 資料夾內（人臉馬賽克功能用）
+```powershell
+git fetch origin fall-training
+python -c "from pathlib import Path; import subprocess; data = subprocess.check_output(['git','show','FETCH_HEAD:model2/pose_cog_fall_classifier.pth']); p = Path('model2/pose_cog_fall_classifier.pth'); p.parent.mkdir(exist_ok=True); p.open('xb').write(data)"
+```
 
 > `yolo11s.pt` 和 `yolo11s-pose.pt` 為 Ultralytics 官方預訓練權重，首次使用且本機缺少檔案時會自動下載。
+
+若要使用獨立的人臉馬賽克功能，請從本專案的 [GitHub Releases](https://github.com/S1352030/school-seat-time/releases) 取得 `best.pt`，放到 `face_mosaic/`。
 
 ## 啟動
 
@@ -32,6 +36,7 @@ python -m venv .venv
 - **S2 BUSY P#7 00:03:12** 表示 2 號座位上的 7 號人物本次已坐 3 分 12 秒。短暫離席時會顯示倒數。人物編號是本次開啟程式期間的追蹤 ID。
 - **AUTO** 依椅子位置建立座位。**FIXED** 依校正位置辨識座位，可處理開機時已被客人遮住的椅子。
 - 主畫面按 `p` 暫停或繼續，按 `v` 顯示或收起冷氣控制視窗，按 `q` 或 Esc 離開。跌倒警示會出現在畫面中央，並在本機輸出通報。
+- 主畫面預設顯示人體骨架，按 `k` 可在下一幀隱藏或顯示，不影響跌倒判斷。綠線為軀幹，水藍線為人物左側肢體，橘線為右側。只繪製已配對追蹤 ID、信心度至少 0.45 且位於畫面內的關鍵點。
 
 自動冷氣分為 0 人（29°C）、1 人（28°C）及 2 人以上（26°C）。偵測人數持續落在同一檔滿 2 秒後，才切換模擬冷氣的設定溫度。
 
@@ -79,22 +84,9 @@ python -m venv .venv
 
 ## 跌倒辨識與通報
 
-`seat_finder.py` 預設用 `yolo11s-pose.pt` 取得肩、髖關鍵點，計算軀幹與畫面垂直方向的夾角。它沿用人物追蹤 ID，確認同一人由直立快速轉為傾斜、髖部同時下移，且傾斜持續後才顯示跌倒警示。肩或髖的關鍵點品質不足時，該人物會顯示 `Pose unavailable`。
+`yolo11s-pose.pt` 取得骨架後，`model2` 根據人物影像和骨架特徵找出疑似跌倒。程式沿用既有的人物追蹤 ID，用軀幹傾角、人物框寬高比和短時間內的髖部下移，確認低姿勢是否持續。髖部快速下移、人物框變寬且分類分數高時，也能偵測畫面中傾角較小的跌倒。疑似時畫面標記 `Possible fall`，確認時顯示跌倒警示。
 
-可用同一支固定幀率影片比較兩種方法的漏報、誤報與出現警示的時間：
-
-```powershell
-.\.venv\Scripts\python.exe seat_finder.py --video clips\trial.mp4
-.\.venv\Scripts\python.exe seat_finder.py --video clips\trial.mp4 --fall-method legacy
-```
-
-`fall_alert.py` 使用攝影機偵測、裁切並追蹤人物，再以跌倒分類模型搭配人物框比例與位移變化判定跌倒。觸發時會在終端機輸出時間、判定結果、信心度與估計傾角。按 `q` 離開。
-
-安裝上述套件後，在同一資料夾執行以下指令。
-
-```powershell
-.\.venv\Scripts\python.exe fall_alert.py
-```
+融合權重預設讀取 `model2/pose_cog_fall_classifier.pth`。權重在其他位置時，可用 `--model2-weights` 指定。
 
 ## 其他偵測腳本
 
@@ -105,6 +97,6 @@ python -m venv .venv
 
 - `yolo11s.pt` Ultralytics YOLO11s 官方預訓練權重，供座位計時、人物追蹤與跌倒辨識使用。
 - `yolo11s-pose.pt` Ultralytics YOLO11s Pose 官方預訓練權重，供骨架跌倒辨識使用。
-- `fall_classifier.pth` 是團隊在 Google Colab 自行訓練的 ResNet-18 跌倒分類權重。
+- `model2/pose_cog_fall_classifier.pth` 來自團隊的 `fall-training` 分支，骨架與重心特徵編碼沿用 `fall-training-初始版本`。
 
 YOLO 權重由 Ultralytics 提供，使用時請遵循相應的授權條款。訓練與測試用的公開樣本依各自來源的使用規範使用。本專案主要用於課程實作與技術展示。
