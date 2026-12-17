@@ -137,6 +137,7 @@ class FusionFallMonitor:
         detections = self._match_detections(frame, tracked_people)
         scores = self._classifier.predict(frame, detections) if detections else {}
         self.observe_detections(now, detections, scores)
+        return detections
 
     def observe_detections(self, now, detections, scores):
         self._frame_alert = None

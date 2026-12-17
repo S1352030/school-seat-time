@@ -15,6 +15,35 @@ BTN_MODE = (20, 235, 175, 280)
 BTN_TEMP_DOWN = (190, 235, 270, 280)
 BTN_TEMP_UP = (285, 235, 365, 280)
 
+# YOLO11-Pose 的 COCO 17 點順序，顏色採用 OpenCV 的 BGR 格式。
+SKELETON_PARTS = (
+    ((95, 245, 130), ((5, 6), (5, 11), (6, 12), (11, 12))),
+    ((255, 220, 60), ((5, 7), (7, 9), (11, 13), (13, 15))),
+    ((60, 165, 255), ((6, 8), (8, 10), (12, 14), (14, 16))),
+    ((240, 235, 210), ((0, 1), (0, 2), (1, 3), (2, 4), (3, 5), (4, 6))),
+)
+
+
+def draw_skeleton(frame, keypoints):
+    """只連接同一人本幀中可見的關節，避免遮擋時畫出錯誤連線。"""
+    height, width = frame.shape[:2]
+    points = {}
+    for index, (x, y, confidence) in enumerate(keypoints):
+        if 0.45 <= confidence <= 1 and 0 < x < width and 0 < y < height:
+            points[index] = (int(x), int(y))
+
+    thickness = max(2, round(min(width, height) / 300))
+    outline = (32, 28, 22)
+    for color, edges in SKELETON_PARTS:
+        for a, b in edges:
+            if a in points and b in points:
+                cv2.line(frame, points[a], points[b], outline, thickness + 2, cv2.LINE_AA)
+                cv2.line(frame, points[a], points[b], color, thickness, cv2.LINE_AA)
+    for index, point in points.items():
+        radius = thickness if index < 5 else thickness + 1
+        cv2.circle(frame, point, radius + 1, outline, -1, cv2.LINE_AA)
+        cv2.circle(frame, point, radius, (245, 250, 255), -1, cv2.LINE_AA)
+
 
 def _button_contains(button, x, y):
     x1, y1, x2, y2 = button

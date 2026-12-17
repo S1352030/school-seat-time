@@ -1,10 +1,12 @@
 import unittest
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 import torch
 
 from seat_fusion_fall import FusionFallMonitor
+from seat_view import SUMMARY_HEIGHT, draw_skeleton
 
 
 UPRIGHT_BOX = (10, 15, 105, 180)
@@ -95,8 +97,55 @@ class FusionFallTests(unittest.TestCase):
         monitor = FusionFallMonitor(model, classifier, "cpu")
         tracks = {7: FALL_BOX, 8: other_box}
         for now in (0.0, 0.15):
-            monitor.start_frame(None, now, tracks)
+            poses = monitor.start_frame(None, now, tracks)
+            np.testing.assert_array_equal(poses[7][1], self.fallen)
+            np.testing.assert_array_equal(poses[8][1], other)
         monitor.assess_person(None, other_box, 8, 0.9)
         self.assertIsNone(monitor.finish_frame())
         monitor.assess_person(None, FALL_BOX, 7, 0.9)
         self.assertEqual(monitor.finish_frame()[0], "P#7 Fall")
+
+
+class SkeletonDisplayTests(unittest.TestCase):
+    def test_hidden_and_invalid_joints_do_not_draw_lines(self):
+        frame = np.zeros((160, 160, 3), dtype=np.uint8)
+        points = np.zeros((17, 3), dtype=np.float32)
+        points[5] = (60, 60, 0.9)
+        points[6] = (120, 60, 0.1)
+        points[7] = (np.nan, 100, 0.9)
+        points[11] = (60, 200, 0.9)
+        points[12] = (0, 0, 0.9)
+        draw_skeleton(frame, points)
+        self.assertTrue(frame[60, 60].any())
+        self.assertFalse(frame[:, 80:].any())
+        self.assertFalse(frame[80:].any())
+        self.assertFalse(frame[:20].any())
+
+    def test_toggle_reuses_pose_and_preserves_alert_and_input(self):
+        from ultralytics.engine.results import Boxes
+        from seat_finder import annotate_frame
+        from seat_tracking import SeatTracker
+
+        frame = np.zeros((200, 320, 3), dtype=np.uint8)
+        boxes = Boxes(torch.tensor([[*FALL_BOX, 7, 0.95, 0]]), frame.shape[:2])
+        points = skeleton((25, 130), (75, 140))
+        result = SimpleNamespace(
+            boxes=SimpleNamespace(xyxy=torch.tensor([FALL_BOX])),
+            keypoints=SimpleNamespace(data=torch.from_numpy(points[None])),
+        )
+        model = Mock()
+        model.predict.return_value = [result]
+        classifier = Mock()
+        classifier.predict.return_value = {7: 0.95}
+        monitor = FusionFallMonitor(model, classifier, "cpu")
+        tracker = SeatTracker()
+        for now, visible in [(0.0, True), (0.15, False), (0.30, True)]:
+            display, count, _ = annotate_frame(
+                frame, boxes, tracker, now, fall_monitor=monitor, show_skeleton=visible,
+            )
+            self.assertEqual(count, 1)
+            self.assertEqual(display[SUMMARY_HEIGHT + 135, 50].any(), visible)
+            self.assertEqual(monitor.finish_frame() is not None, now > 0)
+        self.assertEqual(model.predict.call_count, 3)
+        self.assertEqual(classifier.predict.call_count, 3)
+        self.assertFalse(frame.any())

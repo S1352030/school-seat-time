@@ -25,6 +25,7 @@ from seat_view import (
     draw_people_hud_on_frame,
     draw_seat_summary,
     draw_seats,
+    draw_skeleton,
     draw_table_notice,
     draw_tables,
     draw_virtual_panel,
@@ -46,7 +47,7 @@ TABLEWARE_NAMES = {"bowl", "cup", "fork", "knife", "spoon", "plate", "chopsticks
 BASE_TRACK_CONF = min(PERSON_CONF, CHAIR_CONF, TABLEWARE_CONF)
 TRACK_IOU = 0.50
 
-CAMERA_WINDOW = "Seat Finder | S: seats   P: pause   V: controls   Q: quit"
+CAMERA_WINDOW = "Seat Finder | K: skeleton   S: seats   P: pause   V: controls   Q: quit"
 PANEL_WINDOW = "Virtual Control Panel"
 
 
@@ -66,7 +67,7 @@ def read_boxes(boxes, frame):
 
 def annotate_frame(frame, boxes, tracker, now, person_style=None, *, raw_boxes=None,
                    person_class=0, chair_class=56, dish_classes=None, table_geometry_valid=True,
-                   observations_valid=True, fall_monitor=None, source_time=None):
+                   observations_valid=True, fall_monitor=None, source_time=None, show_skeleton=True):
     """更新座位狀態，回傳畫面、人數與各座位狀態數量。"""
     annotated = frame.copy()
     dish_classes = dish_classes or {}
@@ -74,8 +75,9 @@ def annotate_frame(frame, boxes, tracker, now, person_style=None, *, raw_boxes=N
         track_id: box for cls, box, confidence, track_id in read_boxes(boxes, frame)
         if cls == person_class and confidence >= PERSON_CONF and track_id is not None
     }
+    poses = {}
     if fall_monitor is not None:
-        fall_monitor.start_frame(frame, source_time if source_time is not None else now, tracked_people)
+        poses = fall_monitor.start_frame(frame, source_time if source_time is not None else now, tracked_people)
         person_style = fall_monitor.assess_person
     observations = raw_boxes if raw_boxes is not None else boxes
     people = []
@@ -99,6 +101,11 @@ def annotate_frame(frame, boxes, tracker, now, person_style=None, *, raw_boxes=N
             row.append(overlap / union if overlap * 2 >= union else 0.0)
         scores.append(row)
     matched_ids = {row: people_ids[col] for row, col in best_pairs(scores)}
+    if show_skeleton:
+        for person_id in matched_ids.values():
+            if person_id in poses:
+                _, keypoints = poses[person_id]
+                draw_skeleton(annotated, keypoints)
     for i, (box, confidence) in enumerate(people):
         person_id = matched_ids.get(i)
         color = (255, 180, 0)
@@ -202,6 +209,7 @@ def run_camera(model, fall_monitor, seats_file, *, video=None, headless=False, t
         tracker = calibration.make_tracker()
         paused = False
         show_panel = not headless
+        show_skeleton = not headless
         last_display = None
         frame = None
         people_count, counts, fall_status = 0, Counter(), "Safety: OK"
@@ -256,6 +264,7 @@ def run_camera(model, fall_monitor, seats_file, *, video=None, headless=False, t
                         chair_class=detector.chair_class, dish_classes=detector.dish_classes,
                         table_geometry_valid=valid_geometry,
                         observations_valid=detector.raw_boxes is not None,
+                        show_skeleton=show_skeleton,
                     )
                     log_table_changes(table_log, tracker, previous_tables, source_time)
 
@@ -323,6 +332,8 @@ def run_camera(model, fall_monitor, seats_file, *, video=None, headless=False, t
                 last_panel = draw_virtual_panel(climate, people_count, counts, fall_status, tracker)
                 log_table_changes(table_log, tracker, previous_tables, source_time)
                 prev_time = None
+            elif key in (ord("k"), ord("K")):
+                show_skeleton = not show_skeleton
             elif key in (ord("v"), ord("V")):
                 show_panel = not show_panel
                 if show_panel:
