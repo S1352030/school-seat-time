@@ -41,10 +41,10 @@ MODEL2_WEIGHTS_PATH = PROJECT_DIR / "model2" / "pose_cog_fall_classifier.pth"
 
 IMG_SIZE = 640
 PERSON_CONF = 0.45
-CHAIR_CONF = 0.28
+CHAIR_CONF = 0.50
 TABLEWARE_CONF = 0.35
 TABLEWARE_NAMES = {"bowl", "cup", "fork", "knife", "spoon", "plate", "chopsticks"}
-BASE_TRACK_CONF = min(PERSON_CONF, CHAIR_CONF, TABLEWARE_CONF)
+BASE_TRACK_CONF = 0.28  # 保留原追蹤器的低分候選，椅子另行篩選。
 TRACK_IOU = 0.50
 
 CAMERA_WINDOW = "Seat Finder | K: skeleton   S: seats   P: pause   V: controls   Q: quit"
@@ -87,7 +87,10 @@ def annotate_frame(frame, boxes, tracker, now, person_style=None, *, raw_boxes=N
         if cls == person_class and confidence >= PERSON_CONF:
             people.append((box, confidence))
         elif cls == chair_class and confidence >= CHAIR_CONF:
-            chairs.append(box)
+            # 貼底且只露出一小段的物件（例如電風扇）不足以定位座位。
+            height = frame.shape[0]
+            if box[3] < height * 0.99 or box[3] - box[1] >= height * 0.30:
+                chairs.append(box)
         elif cls in dish_classes and confidence >= TABLEWARE_CONF:
             dishes.append((box, dish_classes[cls]))
 
