@@ -78,7 +78,10 @@ class RestaurantSeatTests(unittest.TestCase):
 
     def test_automatic_chair_ids_survive_reordering_and_occlusion(self):
         tracker = SeatTracker()
+        for t in (-0.5, -0.25):
+            tracker.update({}, [LEFT, RIGHT], t)
         tracker.update({7: AT_LEFT}, [LEFT, RIGHT], 0)
+        tracker.update({7: AT_LEFT}, [RIGHT, LEFT], 1)
         tracker.update({7: AT_LEFT}, [RIGHT, LEFT], 2)
         for t in range(3, 24):
             tracker.update({7: AT_LEFT}, [RIGHT], t)
@@ -87,6 +90,35 @@ class RestaurantSeatTests(unittest.TestCase):
         self.assertEqual(tracker.seats[2].status, "OPEN")
         tracker.update({}, [], 24)
         tracker.update({}, [], 33)
+        self.assertFalse(tracker.seats)
+
+    def test_automatic_chairs_require_stable_observations(self):
+        tracker = SeatTracker()
+        for t, chairs in [(0, [LEFT]), (0.25, [LEFT]), (0.5, []),
+                          (0.75, [LEFT]), (1, [LEFT]), (1.25, [RIGHT]),
+                          (1.5, [RIGHT]), (3, [RIGHT]), (3.1, [RIGHT]), (3.2, [RIGHT])]:
+            tracker.update({}, chairs, t)
+            self.assertFalse(tracker.seats)
+        tracker.update({}, [RIGHT], 3.5)
+        self.assertEqual(tracker.seats[1].box, RIGHT)
+        tracker.update({}, [], 4.5)
+        self.assertIn(1, tracker.seats)
+        tracker.update({}, [], 5.5)
+        self.assertFalse(tracker.seats)
+
+    def test_overlapping_boxes_do_not_create_a_second_seat(self):
+        tracker = SeatTracker()
+        wide = (10, 50, 165, 150)
+        for t in range(6):
+            tracker.update({}, [LEFT, wide], t)
+        self.assertEqual(len(tracker.seats), 1)
+
+    def test_interruption_resets_unconfirmed_chair(self):
+        tracker = SeatTracker()
+        for t in (0, 0.25):
+            tracker.update({}, [LEFT], t)
+        tracker.interrupt_tables()
+        tracker.update({}, [LEFT], 0.5)
         self.assertFalse(tracker.seats)
 
 
@@ -246,6 +278,25 @@ class CalibrationTests(unittest.TestCase):
 
 
 class RestaurantFrameTests(unittest.TestCase):
+    def test_partial_fan_and_low_confidence_boxes_never_become_seats(self):
+        import numpy as np
+        import torch
+        from ultralytics.engine.results import Boxes
+        from seat_finder import annotate_frame
+
+        frame = np.zeros((480, 640, 3), dtype=np.uint8)
+        tracker = SeatTracker()
+        # 截圖裡的兩個貼底框，另加低信心誤判與一張完整的椅子。
+        chair = (20, 220, 160, 479)
+        raw = Boxes(torch.tensor([
+            [315, 366, 431, 479, 0.9, 56], [315, 366, 548, 478, 0.9, 56],
+            [200, 90, 320, 240, 0.36, 56], [*chair, 0.8, 56],
+        ]), frame.shape[:2])
+        for t in (0, 0.25, 0.5, 1, 1.5):
+            _, _, counts = annotate_frame(frame, None, tracker, t, raw_boxes=raw)
+        self.assertEqual(counts["OPEN"], 1)
+        self.assertEqual(tracker.seats[1].box, chair)
+
     def test_summary_counts_seated_and_standing_people_and_ignores_chairs(self):
         import numpy as np
         import torch
@@ -259,7 +310,7 @@ class RestaurantFrameTests(unittest.TestCase):
             [*AT_LEFT, 7, 0.95, 0], [*IN_AISLE, 8, 0.90, 0],
         ], dtype=torch.float32)
         boxes = Boxes(detections, frame.shape[:2])
-        for t in (0, 2):
+        for t in (-0.5, -0.25, 0, 1, 2):
             display, people, counts = annotate_frame(frame, boxes, tracker, t)
         self.assertEqual((people, counts["BUSY"], counts["OPEN"]), (2, 1, 1))
         self.assertEqual(tracker.seats[1].visit.seconds, 2)

@@ -13,6 +13,10 @@ TABLE_APPROACH_SEC = 1.0
 TABLE_CLEAR_SEC = 5.0
 TABLE_REVIEW_SEC = 300.0
 MAX_FRAME_GAP_SEC = 2.0
+CHAIR_CONFIRM_SEC = 0.4
+CHAIR_CONFIRM_FRAMES = 3
+CHAIR_MAX_GAP_SEC = 1.0
+EMPTY_CHAIR_GRACE_SEC = 2.0
 
 
 def intersection_area(a, b):
@@ -21,11 +25,11 @@ def intersection_area(a, b):
     return width * height
 
 
-def chair_overlap(a, b):
+def chair_overlap(a, b, minimum=0.25):
     intersection = intersection_area(a, b)
     union = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - intersection
     iou = intersection / union if union > 0 else 0.0
-    return iou if iou >= 0.25 else 0.0
+    return iou if iou >= minimum else 0.0
 
 
 def seat_score(person, seat):
@@ -48,6 +52,14 @@ def best_pairs(scores):
         return []
     rows, cols = linear_sum_assignment(scores, maximize=True)
     return [(r, c) for r, c in zip(rows, cols) if scores[r][c] > 0]
+
+
+@dataclass
+class ChairCandidate:
+    box: Box
+    since: float
+    last_seen: float
+    hits: int = 1
 
 
 @dataclass
@@ -210,6 +222,7 @@ class SeatTracker:
     def __init__(self, fixed_seats=(), *, table_boxes=None, seat_tables=()):
         self.fixed = bool(fixed_seats)
         self.seats = {i: Seat(box) for i, box in enumerate(fixed_seats, 1)}
+        self.pending_chairs: list[ChairCandidate] = []
         self.next_id = len(self.seats) + 1
         table_boxes = table_boxes or {}
         self.tables = {}
@@ -228,7 +241,7 @@ class SeatTracker:
         # 自動模式以位置維持椅號。椅子被坐著的人遮住時仍保留該座位。
         self.seats = {
             key: seat for key, seat in self.seats.items()
-            if now - seat.chair_seen < AWAY_GRACE_SEC
+            if now - seat.chair_seen < EMPTY_CHAIR_GRACE_SEC
             or (seat.visit and now - seat.visit.last_seen < AWAY_GRACE_SEC)
             or seat.candidate_id is not None
         }
@@ -239,10 +252,34 @@ class SeatTracker:
             seats[row].box = chairs[col]
             seats[row].chair_seen = now
             matched.add(col)
+        # 先匹配既有座位，再處理新框。避免同一物件的大、小框各建立一席。
+        new_boxes = []
         for col, box in enumerate(chairs):
-            if col not in matched:
-                self.seats[self.next_id] = Seat(box, chair_seen=now)
-                self.next_id += 1
+            if col in matched:
+                continue
+            if any(chair_overlap(box, other) >= 0.45 for other in new_boxes):
+                continue
+            if any(chair_overlap(box, seat.box) >= 0.45 for seat in seats):
+                continue
+            new_boxes.append(box)
+
+        # 候選框不計入座位或入座計時。漏一幀或兩次取樣相隔過久就重新確認。
+        previous = [c for c in self.pending_chairs if 0 < now - c.last_seen <= CHAIR_MAX_GAP_SEC]
+        scores = [[chair_overlap(c.box, box, minimum=0.50) for box in new_boxes] for c in previous]
+        matches = {col: previous[row] for row, col in best_pairs(scores)}
+        self.pending_chairs = []
+        for col, box in enumerate(new_boxes):
+            candidate = matches.get(col)
+            if candidate is None:
+                self.pending_chairs.append(ChairCandidate(box, now, now))
+                continue
+            candidate.last_seen = now
+            candidate.hits += 1
+            if candidate.hits < CHAIR_CONFIRM_FRAMES or now - candidate.since < CHAIR_CONFIRM_SEC:
+                self.pending_chairs.append(candidate)
+                continue
+            self.seats[self.next_id] = Seat(box, chair_seen=now)
+            self.next_id += 1
 
     def update(self, people: dict[int, Box], chairs: list[Box], now: float, *,
                visible_people=None, tableware=(), frame_valid=True, tableware_supported=True):
@@ -275,6 +312,7 @@ class SeatTracker:
             self.update_tables(now, visible_people, tableware, frame_valid, tableware_supported)
 
     def interrupt_tables(self):
+        self.pending_chairs.clear()
         self.last_table_frame = None
         for table in self.tables.values():
             table.frame_valid = False
