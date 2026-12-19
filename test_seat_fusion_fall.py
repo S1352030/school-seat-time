@@ -1,3 +1,5 @@
+import io
+import json
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -6,7 +8,7 @@ import numpy as np
 import torch
 
 from seat_fusion_fall import FusionFallMonitor
-from seat_view import SUMMARY_HEIGHT, draw_skeleton
+from seat_view import SUMMARY_HEIGHT, draw_skeleton, pose_metrics
 
 
 UPRIGHT_BOX = (10, 15, 105, 180)
@@ -68,8 +70,37 @@ class FusionFallTests(unittest.TestCase):
     def test_short_classifier_dip_keeps_continuous_posture_evidence(self):
         self.observe(0, 7, 0.95, FALL_BOX, self.fallen)
         self.assertIsNone(self.observe(0.07, 7, 0.45, FALL_BOX, self.fallen)[1])
-        self.assertEqual(self.observe(0.13, 7, 0.45, FALL_BOX, self.fallen)[1][1], 0.95)
+        label, alert = self.observe(0.13, 7, 0.45, FALL_BOX, self.fallen)
+        self.assertIn("45.0%", label)
+        self.assertEqual(alert[1], 0.45)  # Evidence persists, but display the current model output.
         self.assertIsNone(self.observe(0.2, 7, 0.45, FALL_BOX, self.fallen)[1])
+
+    def test_comparison_only_streak_cannot_raise_alert_and_resets_on_loss(self):
+        log = io.StringIO()
+        self.monitor = FusionFallMonitor(None, None, "cpu", comparison_log=log)
+        for i in range(5):
+            label, alert = self.observe(i / 25, 7, 0.87, UPRIGHT_BOX, self.upright)
+            self.assertIsNone(alert)
+            self.assertIn("87.0%", label)
+        self.monitor.observe_detections(0.20, {}, {})
+        self.observe(0.24, 7, 0.87, UPRIGHT_BOX, self.upright)
+        rows = [json.loads(line) for line in log.getvalue().splitlines()]
+        self.assertEqual([row["five_frames"] for row in rows], [False] * 4 + [True, False])
+        self.assertFalse(any(row["fusion"] for row in rows))
+
+    def test_front_collapse_comparison_keeps_original_probability(self):
+        log = io.StringIO()
+        self.monitor = FusionFallMonitor(None, None, "cpu", comparison_log=log)
+        label, _ = self.observe(0, 7, 0.12, UPRIGHT_BOX, self.upright)
+        self.assertIn("12.0%", label)
+        self.fallen[0] = (15, 140, 0.9)
+        self.fallen[13] = (80, 145, 0.9)
+        for i in range(1, 6):
+            self.observe(i / 25, 7, 0.39, FALL_BOX, self.fallen)
+        row = json.loads(log.getvalue().splitlines()[-1])
+        self.assertTrue(row["five_frames"])
+        self.assertFalse(row["fusion"])
+        self.assertEqual(row["fall_probability"], 0.39)
 
     def test_wide_pose_can_confirm_with_occluded_hips(self):
         self.fallen[11:13, 2] = 0.1
@@ -107,6 +138,17 @@ class FusionFallTests(unittest.TestCase):
 
 
 class SkeletonDisplayTests(unittest.TestCase):
+    def test_pose_metrics_use_image_angles_and_omit_invisible_joints(self):
+        points = skeleton((60, 35), (60, 85))
+        center, torso, knee = pose_metrics(points, 320, 180)
+        self.assertEqual(center, (60, 64))
+        self.assertEqual(torso, 0)
+        self.assertIsNone(knee)
+        points[13], points[15] = (55, 125, 0.9), (95, 125, 0.9)
+        self.assertAlmostEqual(pose_metrics(points, 320, 180)[2], 90)
+        points[:, 2] = 0
+        self.assertEqual(pose_metrics(points, 320, 180), (None, None, None))
+
     def test_hidden_and_invalid_joints_do_not_draw_lines(self):
         frame = np.zeros((160, 160, 3), dtype=np.uint8)
         points = np.zeros((17, 3), dtype=np.float32)
