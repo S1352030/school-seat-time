@@ -393,16 +393,22 @@ def main():
         parser.error("--headless requires --video")
     if not args.model2_weights.is_file():
         parser.error(f"找不到融合模型權重 {args.model2_weights}。請依 README 取得 model2，或用 --model2-weights 指定路徑。")
+    comparison = args.fall_log.open("x", encoding="utf-8") if args.fall_log else nullcontext()
+    with comparison as fall_log:
+        run_detection(args, fall_log)
+
+
+def run_detection(args, fall_log):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"啟動中... 運算裝置: {device}")
 
     model = YOLO(prefer_legacy_file(MODEL_PATH))
     pose_model = YOLO(prefer_legacy_file(POSE_MODEL_PATH))
     classifier = PoseCoGClassifier(args.model2_weights, device)
+    fall_monitor = FusionFallMonitor(pose_model, classifier, device,
+                                     pose_size=args.pose_size, comparison_log=fall_log)
     log = args.table_log.open("x", encoding="utf-8") if args.table_log else nullcontext()
-    with log as table_log, (args.fall_log.open("x", encoding="utf-8") if args.fall_log else nullcontext()) as fall_log:
-        fall_monitor = FusionFallMonitor(pose_model, classifier, device,
-                                         pose_size=args.pose_size, comparison_log=fall_log)
+    with log as table_log:
         run_camera(model, fall_monitor, args.seats, video=args.video, headless=args.headless, table_log=table_log)
 
 
