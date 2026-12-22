@@ -13,6 +13,7 @@ import torch
 from ultralytics import YOLO
 
 from climate_control import ClimateControl
+from face_mosaic.privacy import DEFAULT_WEIGHTS, FaceMosaic
 from pose_cog_classifier import PoseCoGClassifier
 from seat_calibration import SEATS_FILE, load_calibration, select_seats_interactive
 from seat_fusion_fall import FusionFallMonitor
@@ -48,7 +49,7 @@ TABLEWARE_NAMES = {"bowl", "cup", "fork", "knife", "spoon", "plate", "chopsticks
 BASE_TRACK_CONF = 0.28  # 保留原追蹤器的低分候選，椅子另行篩選。
 TRACK_IOU = 0.50
 
-CAMERA_WINDOW = "Seat Finder | K: skeleton   S: seats   P: pause   V: controls   Q: quit"
+CAMERA_WINDOW = "Seat Finder | M: mosaic   K: skeleton   S: seats   P: pause   V: controls   Q: quit"
 PANEL_WINDOW = "Virtual Control Panel"
 
 
@@ -68,9 +69,12 @@ def read_boxes(boxes, frame):
 
 def annotate_frame(frame, boxes, tracker, now, person_style=None, *, raw_boxes=None,
                    person_class=0, chair_class=56, dish_classes=None, table_geometry_valid=True,
-                   observations_valid=True, fall_monitor=None, source_time=None, show_skeleton=True):
+                   observations_valid=True, fall_monitor=None, source_time=None, show_skeleton=True, mosaic=None):
     """更新座位狀態，回傳畫面、人數與各座位狀態數量。"""
     annotated = frame.copy()
+    if mosaic is not None:
+        mosaic.update(frame)
+        mosaic.cover(annotated)
     dish_classes = dish_classes or {}
     tracked_people = {
         track_id: box for cls, box, confidence, track_id in read_boxes(boxes, frame)
@@ -194,7 +198,9 @@ def log_table_changes(log, tracker, previous, source_time, *, manual_id=None):
             previous[table_id] = current
 
 
-def run_camera(model, fall_monitor, seats_file, *, video=None, headless=False, table_log=None):
+def run_camera(model, fall_monitor, seats_file, *, video=None, headless=False, table_log=None, mosaic=None):
+    if mosaic is None:
+        mosaic = FaceMosaic()
     climate = ClimateControl()
     cap = cv2.VideoCapture(0 if video is None else str(video))
     try:
@@ -277,7 +283,7 @@ def run_camera(model, fall_monitor, seats_file, *, video=None, headless=False, t
                         chair_class=detector.chair_class, dish_classes=detector.dish_classes,
                         table_geometry_valid=valid_geometry,
                         observations_valid=detector.raw_boxes is not None,
-                        show_skeleton=show_skeleton,
+                        show_skeleton=show_skeleton, mosaic=mosaic,
                     )
                     log_table_changes(table_log, tracker, previous_tables, source_time)
 
@@ -302,6 +308,9 @@ def run_camera(model, fall_monitor, seats_file, *, video=None, headless=False, t
             if headless:
                 continue
             if last_display is not None:
+                status_x = max(0, last_display.shape[1] - 165)
+                cv2.rectangle(last_display, (status_x, 31), (last_display.shape[1], 53), (20, 24, 30), -1)
+                draw_label(last_display, mosaic.status, status_x, 46, (145, 255, 175))
                 show_frame = last_display
                 notice = None
                 if signal_lost_at is not None:
@@ -349,6 +358,16 @@ def run_camera(model, fall_monitor, seats_file, *, video=None, headless=False, t
                 prev_time = None
             elif key in (ord("k"), ord("K")):
                 show_skeleton = not show_skeleton
+            elif key in (ord("m"), ord("M")):
+                # Protect the frozen preview too, without advancing any tracking clocks.
+                if not mosaic.enabled and last_display is not None:
+                    blank = last_display.copy()
+                    blank[SUMMARY_HEIGHT:] = 0
+                    cv2.imshow(CAMERA_WINDOW, blank)
+                    cv2.waitKey(1)
+                mosaic.toggle(frame)
+                if last_display is not None:
+                    mosaic.cover(last_display[SUMMARY_HEIGHT:])
             elif key in (ord("v"), ord("V")):
                 show_panel = not show_panel
                 if show_panel:
@@ -359,7 +378,9 @@ def run_camera(model, fall_monitor, seats_file, *, video=None, headless=False, t
                 tracker.interrupt_tables()
                 fall_monitor.interrupt()
                 prev_time = None
-                updated = select_seats_interactive(frame, seats_file)
+                calibration_frame = frame.copy()
+                mosaic.cover(calibration_frame)
+                updated = select_seats_interactive(calibration_frame, seats_file)
                 if updated != calibration:
                     calibration = updated
                     tracker = calibration.make_tracker()
@@ -379,6 +400,8 @@ def prefer_legacy_file(path: Path) -> Path:
 
 def main():
     parser = argparse.ArgumentParser(description="Run seat and table detection on a camera or fixed-camera video.")
+    parser.add_argument("--mosaic", action="store_true", help="Pixelate detected faces from the first frame.")
+    parser.add_argument("--face-weights", type=Path, default=DEFAULT_WEIGHTS, help="Path to the face detector.")
     parser.add_argument("--video", type=Path, help="Replay a constant-frame-rate video instead of using the camera.")
     parser.add_argument("--seats", type=Path, default=prefer_legacy_file(SEATS_FILE), help="Calibration JSON path.")
     parser.add_argument("--table-log", type=Path, help="Write table state changes to a new JSONL file.")
@@ -389,6 +412,8 @@ def main():
     parser.add_argument("--model2-weights", type=Path, default=MODEL2_WEIGHTS_PATH,
                         help="Path to the fusion classifier weights.")
     args = parser.parse_args()
+    if args.mosaic and not args.face_weights.is_file():
+        parser.error(f"找不到人臉權重 {args.face_weights}。請依 README 下載或使用 --face-weights。")
     if args.headless and args.video is None:
         parser.error("--headless requires --video")
     if not args.model2_weights.is_file():
@@ -402,6 +427,7 @@ def run_detection(args, fall_log):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"啟動中... 運算裝置: {device}")
 
+    mosaic = FaceMosaic(args.face_weights, enabled=args.mosaic, device=device)
     model = YOLO(prefer_legacy_file(MODEL_PATH))
     pose_model = YOLO(prefer_legacy_file(POSE_MODEL_PATH))
     classifier = PoseCoGClassifier(args.model2_weights, device)
@@ -409,7 +435,8 @@ def run_detection(args, fall_log):
                                      pose_size=args.pose_size, comparison_log=fall_log)
     log = args.table_log.open("x", encoding="utf-8") if args.table_log else nullcontext()
     with log as table_log:
-        run_camera(model, fall_monitor, args.seats, video=args.video, headless=args.headless, table_log=table_log)
+        run_camera(model, fall_monitor, args.seats, video=args.video, headless=args.headless,
+                   table_log=table_log, mosaic=mosaic)
 
 
 if __name__ == "__main__":
