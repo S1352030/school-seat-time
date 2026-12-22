@@ -3,11 +3,14 @@
 import math
 import time
 from collections import Counter
+from functools import lru_cache
 
 import cv2
 import numpy as np
+from PIL import Image, ImageDraw, ImageFont
 
 from seat_tracking import AWAY_GRACE_SEC
+from pose_cog_classifier import KP_COG_WEIGHTS, joint_angle
 
 
 SUMMARY_HEIGHT = 84
@@ -43,6 +46,39 @@ def draw_skeleton(frame, keypoints):
         radius = thickness if index < 5 else thickness + 1
         cv2.circle(frame, point, radius + 1, outline, -1, cv2.LINE_AA)
         cv2.circle(frame, point, radius, (245, 250, 255), -1, cv2.LINE_AA)
+
+
+def pose_metrics(keypoints, width, height):
+    """Use visible image coordinates, without stretching a rectangular crop to a square."""
+    points = {i: xy[:2] for i, xy in enumerate(keypoints)
+              if 0.45 <= xy[2] <= 1 and 0 < xy[0] < width and 0 < xy[1] < height}
+    if not points:
+        return None, None, None
+    center = np.average(list(points.values()), weights=[KP_COG_WEIGHTS[i] for i in points], axis=0)
+    shoulders = [points[i] for i in (5, 6) if i in points]
+    hips = [points[i] for i in (11, 12) if i in points]
+    torso = None
+    if shoulders and hips:
+        dx, dy = abs(np.mean(shoulders, axis=0) - np.mean(hips, axis=0))
+        if dx or dy:
+            torso = math.degrees(math.atan2(dx, dy))
+    knees = []
+    for a, b, c in ((11, 13, 15), (12, 14, 16)):
+        if a in points and b in points and c in points:
+            angle = joint_angle(points[a], points[b], points[c])
+            if angle is not None:
+                knees.append(angle)
+    return tuple(map(int, center)), torso, sum(knees) / len(knees) if knees else None
+
+
+def draw_pose_metrics(frame, keypoints, box):
+    center, torso, knee = pose_metrics(keypoints, frame.shape[1], frame.shape[0])
+    if center is not None:
+        cv2.circle(frame, center, 6, (0, 245, 255), -1, cv2.LINE_AA)
+        cv2.circle(frame, center, 4, (0, 30, 225), -1, cv2.LINE_AA)
+    torso_text, knee_text = ("--" if a is None else f"{a:.0f}" for a in (torso, knee))
+    draw_label(frame, f"Torso {torso_text} | Knee {knee_text} deg", box[0], max(36, box[1] + 16),
+               (125, 240, 255))
 
 
 def _button_contains(button, x, y):
@@ -165,6 +201,21 @@ def draw_people_hud_on_frame(frame, people_count: int):
     )
 
 
+@lru_cache(maxsize=4)
+def _alert_title(size):
+    for path in ("msjhbd.ttc", "NotoSansCJK-Bold.ttc", "PingFang.ttc", "simhei.ttf"):
+        try:
+            font = ImageFont.truetype(path, size)
+        except OSError:
+            continue
+        title = "跌倒警示　請立即查看"
+        left, top, right, bottom = font.getbbox(title)
+        image = Image.new("RGB", (right - left, bottom - top), (190, 15, 15))
+        ImageDraw.Draw(image).text((-left, -top), title, font=font, fill="white")
+        return cv2.cvtColor(np.asarray(image), cv2.COLOR_RGB2BGR)
+    return None
+
+
 def draw_fall_alert_banner(frame, alert_text: str):
     """當偵測到有人跌倒時，觸發全螢幕重大警示（紅色警戒光暈 + 閃爍粗框 + 中央超大警告看板）"""
     h, w, _ = frame.shape
@@ -190,17 +241,14 @@ def draw_fall_alert_banner(frame, alert_text: str):
     cv2.rectangle(frame, (x1, y1), (x2, y2), (15, 15, 190), -1)
     cv2.rectangle(frame, (x1, y1), (x2, y2), border_color, 5)
 
-    title = "!! DANGER: FALL DETECTED !!"
-    (tw, _), _ = cv2.getTextSize(title, cv2.FONT_HERSHEY_SIMPLEX, 1.05, 3)
-    cv2.putText(
-        frame,
-        title,
-        ((w - tw) // 2, y1 + 52),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        1.05,
-        (255, 255, 255),
-        3,
-    )
+    title = _alert_title(max(10, min(40, (box_w - 20) // 10)))
+    if title is not None and title.shape[1] <= w and y1 >= 0:
+        th, tw = title.shape[:2]
+        left, top = (w - tw) // 2, y1 + 38 - th // 2
+        frame[top:top + th, left:left + tw] = title
+    else:
+        cv2.putText(frame, "FALL DETECTED", (max(0, w // 2 - 130), max(20, y1 + 52)),
+                    cv2.FONT_HERSHEY_SIMPLEX, 1.0, (255, 255, 255), 2)
 
     sub_text = f"TARGET: {alert_text}"
     (sw, _), _ = cv2.getTextSize(sub_text, cv2.FONT_HERSHEY_SIMPLEX, 0.78, 2)

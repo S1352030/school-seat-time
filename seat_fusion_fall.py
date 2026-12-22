@@ -1,6 +1,8 @@
 """Confirm model2's fall candidates with posture measured across frames."""
 
+import json
 import math
+import threading
 import time
 from dataclasses import dataclass
 
@@ -56,14 +58,14 @@ class FusionTrack:
     last_seen: float
     upright: tuple[float, FallPosture] | None = None
     candidate_since: float | None = None
-    last_positive: tuple[float, float] | None = None
+    last_positive: float | None = None
 
     def observe(self, now, score, pose):
         self.last_seen = now
         if pose.angle is not None and pose.angle <= 35 and score < FALL_PROBABILITY:
             self.upright = (now, pose)
         if score >= FALL_PROBABILITY:
-            self.last_positive = (now, score)
+            self.last_positive = now
 
         tilt = fraction(pose.angle or 0, 40, 75)
         width = fraction(pose.aspect, 0.75, 1.25)
@@ -84,7 +86,7 @@ class FusionTrack:
             return True
 
         posture = max(width, 0.50 * tilt + 0.50 * drop, 0.60 * width + 0.40 * drop)
-        recent_positive = self.last_positive is not None and now - self.last_positive[0] <= SCORE_MEMORY_SECONDS
+        recent_positive = self.last_positive is not None and now - self.last_positive <= SCORE_MEMORY_SECONDS
         if not recent_positive or posture < POSTURE_EVIDENCE:
             self.candidate_since = None
             return False
@@ -93,27 +95,78 @@ class FusionTrack:
         return now - self.candidate_since >= CONFIRM_SECONDS
 
 
+@dataclass
+class StreakTrack:
+    """Comparison rule from docs/seat_finder11.py, evaluated on the same fresh scores."""
+    reference_height: float = 0.0
+    streak: int = 0
+
+    def observe(self, box, points, score):
+        x1, y1, x2, y2 = map(int, box)
+        width, height = max(1, x2 - x1), max(1, y2 - y1)
+        # The reference implementation measures geometry in normalized crop coordinates.
+        xy = np.clip((points[:, :2] - (x1, y1)) / (width, height), 0, 1)
+        valid = np.isfinite(points).all(axis=1) & (points[:, 2] >= 0.25)
+
+        def midpoint(start, stop):
+            group = xy[start:stop][valid[start:stop]]
+            return group.mean(axis=0) if len(group) else None
+
+        shoulders, hips = midpoint(5, 7), midpoint(11, 13)
+        upright = True
+        if shoulders is not None and hips is not None:
+            dx, dy = abs(shoulders - hips)
+            upright = math.degrees(math.atan2(dx, max(dy, 1e-6))) < 25
+        if upright and height > width:
+            self.reference_height = max(self.reference_height * 0.98, height)
+        head = midpoint(0, 5)
+        front = (
+            score >= 0.35 and hips is not None and valid[13:15].any()
+            and (head is None or hips[1] - head[1] <= 0.08 or head[1] >= 0.68)
+            and height <= 0.55 * self.reference_height and width / height >= 1.15
+        )
+        self.streak = self.streak + 1 if score >= 0.52 or front else 0
+        return self.streak >= 5
+
+
+def _beep():
+    try:
+        import winsound
+        winsound.Beep(1200, 350)
+    except (ImportError, RuntimeError):
+        pass
+
+
 class FusionFallMonitor:
-    def __init__(self, model, classifier, device):
+    def __init__(self, model, classifier, device, *, pose_size=416, comparison_log=None):
         self._model = model
         self._classifier = classifier
         self._device = str(device)
+        self._pose_size = pose_size
+        self._precision = {}
+        if self._device.startswith("cuda"):
+            from ultralytics.utils import DEFAULT_CFG_DICT
+            self._precision = {"quantize": 16} if "quantize" in DEFAULT_CFG_DICT else {"half": True}
+        self._comparison_log = comparison_log
         self._last_alert_time = 0.0
         self.interrupt()
 
     def interrupt(self):
         self._tracks = {}
+        self._streaks = {}
         self._observations = {}
         self._frame_alert = None
 
     def _match_detections(self, frame, tracked_people):
         if not tracked_people:
             return {}
-        result = self._model.predict(frame, device=self._device, conf=0.35, verbose=False)[0]
+        result = self._model.predict(
+            frame, device=self._device, imgsz=self._pose_size, conf=0.35, verbose=False, **self._precision,
+        )[0]
         if result.boxes is None or result.keypoints is None:
             return {}
         pose_boxes = result.boxes.xyxy.tolist()
-        keypoints = result.keypoints.data.cpu().numpy()
+        keypoints = result.keypoints.data.float().cpu().numpy()
         track_ids = list(tracked_people)
         scores = [
             [self._match_score(box, pose_box) for pose_box in pose_boxes]
@@ -146,6 +199,8 @@ class FusionFallMonitor:
             track_id: track for track_id, track in self._tracks.items()
             if 0 < now - track.last_seen <= MAX_POSE_GAP_SEC
         }
+        self._streaks = {key: value for key, value in self._streaks.items()
+                         if key in self._tracks and key in scores}
         for track_id, track in self._tracks.items():
             if track_id not in scores:
                 track.candidate_since = None
@@ -157,8 +212,14 @@ class FusionFallMonitor:
             if track is None:
                 self._tracks[track_id] = track = FusionTrack(now)
             fallen = track.observe(now, score, posture)
-            alert_score = track.last_positive[1] if fallen else score
-            self._observations[track_id] = (alert_score, posture.angle, fallen)
+            self._observations[track_id] = (score, posture.angle, fallen)
+            if self._comparison_log is not None:
+                streak = self._streaks.setdefault(track_id, StreakTrack())
+                alternate = streak.observe(box, keypoints, score)
+                print(json.dumps({
+                    "seconds": round(now, 4), "track": track_id, "fall_probability": float(score),
+                    "fusion": fallen, "five_frames": alternate,
+                }), file=self._comparison_log)
 
     def assess_person(self, frame, box, track_id, confidence):
         label = f"P#{track_id}" if track_id is not None else "Person"
@@ -170,10 +231,10 @@ class FusionFallMonitor:
             alert_text = f"{label} Fall"
             if self._frame_alert is None or score > self._frame_alert[1]:
                 self._frame_alert = (alert_text, score, angle)
-            return (0, 0, 255), f"{alert_text} | {score:.2f}"
+            return (0, 0, 255), f"{alert_text} | {score:.1%}"
         if score >= FALL_PROBABILITY:
-            return (0, 200, 255), f"{label} | Possible fall"
-        return (255, 180, 0), label
+            return (0, 200, 255), f"{label} | Possible fall {score:.1%}"
+        return (255, 180, 0), f"{label} | P(fall) {score:.1%}"
 
     def finish_frame(self):
         return self._frame_alert
@@ -184,10 +245,6 @@ class FusionFallMonitor:
         event_type, score, angle_deg = alert
         timestamp = time.strftime("%Y-%m-%d %H:%M:%S")
         angle = f"{angle_deg:.1f}°" if angle_deg is not None else "未入鏡"
-        print(f"[🚨 跌倒通報] {timestamp} | 狀態: {event_type} | 信心度: {score:.2f} | 傾角: {angle}")
+        print(f"[跌倒通報] {timestamp} | {event_type} | 當幀跌倒機率: {score:.1%} | 傾角: {angle}")
         self._last_alert_time = now
-        try:
-            import winsound
-            winsound.Beep(1200, 350)
-        except (ImportError, RuntimeError):
-            pass
+        threading.Thread(target=_beep, daemon=True).start()

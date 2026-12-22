@@ -25,7 +25,7 @@ def _avg_valid_points(kps, indices, conf_thresh=0.25):
     return np.mean(pts, axis=0) if pts else None
 
 
-def _calc_3pt_angle(a, b, c):
+def joint_angle(a, b, c):
     """計算三點夾角（以 b 為頂點，回傳 0~180 度）。"""
     ba = a - b
     bc = c - b
@@ -77,18 +77,6 @@ def encode_pose(kps_xyc, img_w, img_h, conf_thresh=0.25):
 
     torso_angle_norm = torso_angle_deg / 90.0
 
-    knee_angles = []
-    for hip_i, knee_i, ankle_i in [(11, 13, 15), (12, 14, 16)]:
-        if (
-            norm_kps[hip_i, 2] >= conf_thresh
-            and norm_kps[knee_i, 2] >= conf_thresh
-            and norm_kps[ankle_i, 2] >= conf_thresh
-        ):
-            ang = _calc_3pt_angle(norm_kps[hip_i, :2], norm_kps[knee_i, :2], norm_kps[ankle_i, :2])
-            if ang is not None:
-                knee_angles.append(ang)
-    knee_angle_deg = float(np.mean(knee_angles)) if knee_angles else 180.0
-
     if np.sum(valid_mask) >= 2:
         xs = norm_kps[valid_mask, 0]
         ys = norm_kps[valid_mask, 1]
@@ -99,7 +87,6 @@ def encode_pose(kps_xyc, img_w, img_h, conf_thresh=0.25):
     crop_aspect = float(np.clip((img_w / max(img_h, 1)) / 5.0, 0.0, 1.0))
     cog_above_ankle = float(ankle_mid[1] - cog_y) if ankle_mid is not None else float(0.85 - cog_y)
     head_above_hip = float(hip_mid[1] - head_mid[1]) if (head_mid is not None and hip_mid is not None) else 0.0
-    head_y_norm = float(head_mid[1]) if head_mid is not None else cog_y
 
     geo_feats = np.array([
         cog_x, cog_y, cog_height_ratio, torso_angle_norm, is_inverted,

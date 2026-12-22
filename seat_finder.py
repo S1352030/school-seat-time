@@ -23,6 +23,7 @@ from seat_view import (
     draw_fall_alert_banner,
     draw_label,
     draw_people_hud_on_frame,
+    draw_pose_metrics,
     draw_seat_summary,
     draw_seats,
     draw_skeleton,
@@ -109,6 +110,7 @@ def annotate_frame(frame, boxes, tracker, now, person_style=None, *, raw_boxes=N
             if person_id in poses:
                 _, keypoints = poses[person_id]
                 draw_skeleton(annotated, keypoints)
+                draw_pose_metrics(annotated, keypoints, tracked_people[person_id])
     for i, (box, confidence) in enumerate(people):
         person_id = matched_ids.get(i)
         color = (255, 180, 0)
@@ -221,6 +223,8 @@ def run_camera(model, fall_monitor, seats_file, *, video=None, headless=False, t
         source_time = 0.0
         start_time = time.monotonic()
         prev_time = None
+        previous_tick = None
+        smoothed_dt = None
         signal_lost_at = None
         frame_number = 0
         previous_tables = {}
@@ -248,6 +252,12 @@ def run_camera(model, fall_monitor, seats_file, *, video=None, headless=False, t
                     frame = incoming
                     tick = time.monotonic()
                     source_time = frame_number / fps if video is not None else tick - start_time
+                    if prev_time is None:
+                        smoothed_dt = None
+                    elif tick > previous_tick:
+                        elapsed = tick - previous_tick
+                        smoothed_dt = elapsed if smoothed_dt is None else 0.85 * smoothed_dt + 0.15 * elapsed
+                    previous_tick = tick
                     frame_number += 1
                     dt = 0.0 if prev_time is None else source_time - prev_time
                     prev_time = source_time
@@ -275,13 +285,15 @@ def run_camera(model, fall_monitor, seats_file, *, video=None, headless=False, t
                     camera_view = last_display[SUMMARY_HEIGHT:]
                     draw_ac_hud_on_frame(camera_view, climate)
                     draw_people_hud_on_frame(camera_view, people_count)
+                    fps_text = f"{1 / smoothed_dt:.1f}" if smoothed_dt else "--"
+                    draw_label(last_display, f"FPS {fps_text}", width - 105, 24, (145, 255, 175))
 
                     fall_status = "Safety: OK"
                     alert = fall_monitor.finish_frame()
                     if alert is not None:
-                        alert_text, _, _ = alert
+                        alert_text, probability, _ = alert
                         fall_status = f"ALERT: {alert_text}"
-                        draw_fall_alert_banner(camera_view, alert_text)
+                        draw_fall_alert_banner(camera_view, f"{alert_text} {probability:.1%}")
                         if video is None:
                             fall_monitor.notify_if_due(alert, time.time())
 
@@ -370,6 +382,9 @@ def main():
     parser.add_argument("--video", type=Path, help="Replay a constant-frame-rate video instead of using the camera.")
     parser.add_argument("--seats", type=Path, default=prefer_legacy_file(SEATS_FILE), help="Calibration JSON path.")
     parser.add_argument("--table-log", type=Path, help="Write table state changes to a new JSONL file.")
+    parser.add_argument("--fall-log", type=Path, help="Compare fusion and five-frame decisions in a new JSONL file.")
+    parser.add_argument("--pose-size", type=int, choices=(416, 640), default=416,
+                        help="Pose inference size. Use 640 for distant people.")
     parser.add_argument("--headless", action="store_true", help="Replay a video without opening GUI windows.")
     parser.add_argument("--model2-weights", type=Path, default=MODEL2_WEIGHTS_PATH,
                         help="Path to the fusion classifier weights.")
@@ -378,12 +393,20 @@ def main():
         parser.error("--headless requires --video")
     if not args.model2_weights.is_file():
         parser.error(f"找不到融合模型權重 {args.model2_weights}。請依 README 取得 model2，或用 --model2-weights 指定路徑。")
+    comparison = args.fall_log.open("x", encoding="utf-8") if args.fall_log else nullcontext()
+    with comparison as fall_log:
+        run_detection(args, fall_log)
+
+
+def run_detection(args, fall_log):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"啟動中... 運算裝置: {device}")
 
     model = YOLO(prefer_legacy_file(MODEL_PATH))
     pose_model = YOLO(prefer_legacy_file(POSE_MODEL_PATH))
-    fall_monitor = FusionFallMonitor(pose_model, PoseCoGClassifier(args.model2_weights, device), device)
+    classifier = PoseCoGClassifier(args.model2_weights, device)
+    fall_monitor = FusionFallMonitor(pose_model, classifier, device,
+                                     pose_size=args.pose_size, comparison_log=fall_log)
     log = args.table_log.open("x", encoding="utf-8") if args.table_log else nullcontext()
     with log as table_log:
         run_camera(model, fall_monitor, args.seats, video=args.video, headless=args.headless, table_log=table_log)
