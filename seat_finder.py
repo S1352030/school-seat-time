@@ -286,7 +286,8 @@ def run_camera(model, fall_monitor, seats_file, *, video=None, headless=False, t
                     draw_ac_hud_on_frame(camera_view, climate)
                     draw_people_hud_on_frame(camera_view, people_count)
                     fps_text = f"{1 / smoothed_dt:.1f}" if smoothed_dt else "--"
-                    draw_label(last_display, f"FPS {fps_text}", width - 105, 24, (145, 255, 175))
+                    accelerator = "GPU" if model.device.type == "cuda" else "CPU"
+                    draw_label(last_display, f"{accelerator} | FPS {fps_text}", width - 165, 24, (145, 255, 175))
 
                     fall_status = "Safety: OK"
                     alert = fall_monitor.finish_frame()
@@ -400,7 +401,12 @@ def main():
 
 def run_detection(args, fall_log):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"啟動中... 運算裝置: {device}")
+    if device.type == "cuda":
+        print(f"運算裝置 GPU｜{torch.cuda.get_device_name(device)}")
+    elif torch.version.cuda is None:
+        print("運算裝置 CPU｜目前為 CPU 版 PyTorch。若有 NVIDIA 顯卡，請參考 README 的 GPU 加速設定。")
+    else:
+        print("運算裝置 CPU｜無法使用 CUDA，請確認 NVIDIA 驅動程式與顯卡狀態。")
 
     model = YOLO(prefer_legacy_file(MODEL_PATH))
     pose_model = YOLO(prefer_legacy_file(POSE_MODEL_PATH))

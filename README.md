@@ -30,6 +30,22 @@ python -m venv .venv
 .\.venv\Scripts\python.exe seat_finder.py
 ```
 
+### GPU 加速
+
+主畫面右上角的 `GPU | FPS` 或 `CPU | FPS` 顯示人物追蹤模型實際使用的裝置和處理速度。啟動時，終端機會列出顯卡名稱或使用 CPU 的原因。
+
+若有 NVIDIA 顯卡卻看到 CPU，請先在同一個虛擬環境檢查 PyTorch。版本含 `+cpu` 表示目前套件沒有 CUDA 支援。
+
+```powershell
+.\.venv\Scripts\python.exe -c "import torch; print(torch.__version__, torch.cuda.is_available())"
+```
+
+在 Windows、Python 3.10、RTX 4060 Laptop GPU 且驅動支援 CUDA 13.0 的環境，可先關閉正在執行的程式，安裝以下版本後重新啟動。其他環境請依 [PyTorch 官方安裝選項](https://pytorch.org/get-started/locally/) 選擇相容版本。無 NVIDIA 顯卡時可繼續使用 CPU。
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install --index-url https://download.pytorch.org/whl/cu130 torch==2.14.1+cu130 torchvision==0.29.1+cu130
+```
+
 ## 畫面與操作
 
 - 主畫面上方分別顯示個別座位計時狀態與可帶位桌數。右上角顯示模擬冷氣溫度，左下角顯示當下人數，包含走道上的人。
