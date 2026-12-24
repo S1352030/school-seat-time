@@ -54,10 +54,13 @@ class FaceMosaic:
             self._error = str(exc) or type(exc).__name__
             print(f"人臉馬賽克失敗，已遮蔽畫面。請檢查權重後按 M 關閉再開啟。{self._error}")
 
-    def toggle(self):
+    def toggle(self, frame=None):
+        """主視窗在重畫預覽時才偵測。傳入影格的呼叫端可立即取得遮罩。"""
         self.enabled = not self.enabled
         self._error = None
         self._boxes = None
+        if frame is not None:
+            self.update(frame)
 
     def cover(self, display):
         if not self.enabled:

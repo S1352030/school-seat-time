@@ -69,9 +69,13 @@ def read_boxes(boxes, frame):
 
 def annotate_frame(frame, boxes, tracker, now, person_style=None, *, raw_boxes=None,
                    person_class=0, chair_class=56, dish_classes=None, table_geometry_valid=True,
-                   observations_valid=True, fall_monitor=None, source_time=None, show_skeleton=True):
+                   observations_valid=True, fall_monitor=None, source_time=None, show_skeleton=True, mosaic=None):
     """更新座位狀態，回傳畫面、人數與各座位狀態數量。"""
     annotated = frame.copy()
+    # 單獨呼叫時可以直接遮罩。主視窗保留原始標註，只在 render_preview 套用一次。
+    if mosaic is not None:
+        mosaic.update(frame)
+        mosaic.cover(annotated)
     dish_classes = dish_classes or {}
     tracked_people = {
         track_id: box for cls, box, confidence, track_id in read_boxes(boxes, frame)
@@ -301,7 +305,9 @@ def run_camera(model, fall_monitor, seats_file, *, video=None, headless=False, t
 
                     climate.update(people_count, seat_now, dt)
                     fps_text = f"{1 / smoothed_dt:.1f}" if smoothed_dt else "--"
-                    draw_label(last_display, f"FPS {fps_text}", width - 105, 24, (145, 255, 175))
+                    # YOLO 可保留 CPU 上的原始權重，畫面應顯示實際推論裝置。
+                    accelerator = "GPU" if model.predictor.device.type == "cuda" else "CPU"
+                    draw_label(last_display, f"{accelerator} | FPS {fps_text}", width - 165, 24, (145, 255, 175))
 
                     fall_status = "Safety: OK"
                     alert = fall_monitor.finish_frame()
@@ -426,7 +432,12 @@ def main():
 
 def run_detection(args, fall_log):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"啟動中... 運算裝置: {device}")
+    if device.type == "cuda":
+        print(f"運算裝置 GPU｜{torch.cuda.get_device_name(device)}")
+    elif torch.version.cuda is None:
+        print("運算裝置 CPU｜目前為 CPU 版 PyTorch。若有 NVIDIA 顯卡，請參考 README 的 GPU 加速設定。")
+    else:
+        print("運算裝置 CPU｜無法使用 CUDA，請確認 NVIDIA 驅動程式與顯卡狀態。")
 
     mosaic = FaceMosaic(args.face_weights, enabled=args.mosaic, device=device)
     model = YOLO(prefer_legacy_file(MODEL_PATH))
