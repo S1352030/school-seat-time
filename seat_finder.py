@@ -72,6 +72,7 @@ def annotate_frame(frame, boxes, tracker, now, person_style=None, *, raw_boxes=N
                    observations_valid=True, fall_monitor=None, source_time=None, show_skeleton=True, mosaic=None):
     """更新座位狀態，回傳畫面、人數與各座位狀態數量。"""
     annotated = frame.copy()
+    # 單獨呼叫時可以直接遮罩。主視窗保留原始標註，只在 render_preview 套用一次。
     if mosaic is not None:
         mosaic.update(frame)
         mosaic.cover(annotated)
@@ -198,6 +199,21 @@ def log_table_changes(log, tracker, previous, source_time, *, manual_id=None):
             previous[table_id] = current
 
 
+def render_preview(frame, annotated, mosaic, climate, people_count, alert):
+    """保留未遮罩的標註畫面，暫停切換時只重畫預覽，不重跑追蹤。"""
+    display = annotated.copy()
+    camera_view = display[SUMMARY_HEIGHT:]
+    mosaic.update(frame)
+    mosaic.cover(camera_view)
+    draw_ac_hud_on_frame(camera_view, climate)
+    draw_people_hud_on_frame(camera_view, people_count)
+    if alert is not None:
+        alert_text, probability, _ = alert
+        draw_fall_alert_banner(camera_view, f"{alert_text} {probability:.1%}")
+    draw_label(display, mosaic.status, display.shape[1] - 165, 46, (145, 255, 175))
+    return display
+
+
 def run_camera(model, fall_monitor, seats_file, *, video=None, headless=False, table_log=None, mosaic=None):
     if mosaic is None:
         mosaic = FaceMosaic()
@@ -221,7 +237,7 @@ def run_camera(model, fall_monitor, seats_file, *, video=None, headless=False, t
         paused = False
         show_panel = not headless
         show_skeleton = not headless
-        last_display = None
+        preview = None
         frame = None
         people_count, counts, fall_status = 0, Counter(), "Safety: OK"
         last_panel = draw_virtual_panel(climate, people_count, counts, fall_status, tracker)
@@ -283,36 +299,32 @@ def run_camera(model, fall_monitor, seats_file, *, video=None, headless=False, t
                         chair_class=detector.chair_class, dish_classes=detector.dish_classes,
                         table_geometry_valid=valid_geometry,
                         observations_valid=detector.raw_boxes is not None,
-                        show_skeleton=show_skeleton, mosaic=mosaic,
+                        show_skeleton=show_skeleton,
                     )
                     log_table_changes(table_log, tracker, previous_tables, source_time)
 
                     climate.update(people_count, seat_now, dt)
-                    camera_view = last_display[SUMMARY_HEIGHT:]
-                    draw_ac_hud_on_frame(camera_view, climate)
-                    draw_people_hud_on_frame(camera_view, people_count)
                     fps_text = f"{1 / smoothed_dt:.1f}" if smoothed_dt else "--"
-                    accelerator = "GPU" if model.device.type == "cuda" else "CPU"
+                    # YOLO 可保留 CPU 上的原始權重，畫面應顯示實際推論裝置。
+                    accelerator = "GPU" if model.predictor.device.type == "cuda" else "CPU"
                     draw_label(last_display, f"{accelerator} | FPS {fps_text}", width - 165, 24, (145, 255, 175))
 
                     fall_status = "Safety: OK"
                     alert = fall_monitor.finish_frame()
                     if alert is not None:
-                        alert_text, probability, _ = alert
-                        fall_status = f"ALERT: {alert_text}"
-                        draw_fall_alert_banner(camera_view, f"{alert_text} {probability:.1%}")
+                        fall_status = f"ALERT: {alert[0]}"
                         if video is None:
                             fall_monitor.notify_if_due(alert, time.time())
 
                     last_panel = draw_virtual_panel(climate, people_count, counts, fall_status, tracker)
+                    preview = None
 
+            if frame is not None and preview is None:
+                preview = render_preview(frame, last_display, mosaic, climate, people_count, alert)
             if headless:
                 continue
-            if last_display is not None:
-                status_x = max(0, last_display.shape[1] - 165)
-                cv2.rectangle(last_display, (status_x, 31), (last_display.shape[1], 53), (20, 24, 30), -1)
-                draw_label(last_display, mosaic.status, status_x, 46, (145, 255, 175))
-                show_frame = last_display
+            if preview is not None:
+                show_frame = preview
                 notice = None
                 if signal_lost_at is not None:
                     notice = "Camera signal lost | Tables unavailable"
@@ -323,13 +335,17 @@ def run_camera(model, fall_monitor, seats_file, *, video=None, headless=False, t
                 elif release_message is not None and time.monotonic() < release_message[0]:
                     notice = release_message[1]
                 if notice is not None:
-                    show_frame = last_display.copy()
+                    show_frame = preview.copy()
                     draw_table_notice(show_frame, notice)
                 cv2.imshow(CAMERA_WINDOW, show_frame)
             if show_panel:
                 cv2.imshow(PANEL_WINDOW, last_panel)
 
             key = cv2.waitKey(20 if paused or signal_lost_at is not None else 1) & 0xFF
+            if key in (ord("m"), ord("M")):
+                mosaic.toggle()
+                preview = None
+                continue
             if release_input is not None:
                 if ord("0") <= key <= ord("9") and len(release_input) < 9:
                     release_input += chr(key)
@@ -359,16 +375,6 @@ def run_camera(model, fall_monitor, seats_file, *, video=None, headless=False, t
                 prev_time = None
             elif key in (ord("k"), ord("K")):
                 show_skeleton = not show_skeleton
-            elif key in (ord("m"), ord("M")):
-                # Protect the frozen preview too, without advancing any tracking clocks.
-                if not mosaic.enabled and last_display is not None:
-                    blank = last_display.copy()
-                    blank[SUMMARY_HEIGHT:] = 0
-                    cv2.imshow(CAMERA_WINDOW, blank)
-                    cv2.waitKey(1)
-                mosaic.toggle(frame)
-                if last_display is not None:
-                    mosaic.cover(last_display[SUMMARY_HEIGHT:])
             elif key in (ord("v"), ord("V")):
                 show_panel = not show_panel
                 if show_panel:
