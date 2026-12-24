@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import cv2
 from ultralytics import YOLO
 
@@ -17,7 +19,7 @@ def apply_mosaic(frame, x1, y1, x2, y2, block_size=15):
   small_w = max(1, roi_w // block_size)
   small_h = max(1, roi_h // block_size)
 
-  small = cv2.resize(roi, (small_w, small_h), interpolation=cv2.INTER_LINEAR)
+  small = cv2.resize(roi, (small_w, small_h), interpolation=cv2.INTER_AREA)
   mosaic_roi = cv2.resize(
       small, (roi_w, roi_h), interpolation=cv2.INTER_NEAREST
   )
@@ -26,7 +28,7 @@ def apply_mosaic(frame, x1, y1, x2, y2, block_size=15):
 
 
 def main():
-  model_path = r"runs\face_det\exp17\weights\best.pt"
+  model_path = Path(__file__).resolve().with_name("best.pt")
   model = YOLO(model_path)
 
   cap = cv2.VideoCapture(0, cv2.CAP_DSHOW)
@@ -47,7 +49,6 @@ def main():
         source=frame,
         imgsz=640,
         conf=conf_threshold,
-        device=0,
         verbose=False,
     )
 

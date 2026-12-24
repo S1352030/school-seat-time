@@ -13,7 +13,7 @@ python -c "from pathlib import Path; import subprocess; data = subprocess.check_
 
 > `yolo11s.pt` 和 `yolo11s-pose.pt` 為 Ultralytics 官方預訓練權重，首次使用且本機缺少檔案時會自動下載。
 
-若要使用獨立的人臉馬賽克功能，請從本專案的 [GitHub Releases](https://github.com/S1352030/school-seat-time/releases) 取得 `best.pt`，放到 `face_mosaic/`。
+若要使用人臉馬賽克，請從本專案的 [GitHub Releases](https://github.com/S1352030/school-seat-time/releases) 取得 `best.pt`，放到 `face_mosaic/`。也可用 `--face-weights` 指定檔案。
 
 ## 啟動
 
@@ -40,6 +40,19 @@ python -m venv .venv
 - 主畫面預設顯示人體骨架，按 `k` 可在下一幀隱藏或顯示，不影響跌倒判斷。綠線為軀幹，水藍線為人物左側肢體，橘線為右側。只繪製已配對追蹤 ID、信心度至少 0.45 且位於畫面內的關鍵點。
 
 自動冷氣分為 0 人（29°C）、1 人（28°C）及 2 人以上（26°C）。偵測人數持續落在同一檔滿 2 秒後，才切換模擬冷氣的設定溫度。
+
+## 人臉馬賽克
+
+預設關閉，按主畫面的 `m` 切換。若要從第一幀就遮蔽，請用以下指令。
+
+```powershell
+.\.venv\Scripts\python.exe seat_finder.py --mosaic
+```
+
+- `Mosaic ON (2)` 表示當幀有兩個偵測框。程式沿用同一支攝影機，每幀以原圖偵測人臉，將框往四邊各擴大 15% 後在顯示副本上打馬賽克。座位、骨架與跌倒分類仍讀原圖。
+- 暫停時按 `m` 也能立即開關遮罩，座位校正沿用相同的偵測框。關閉期間不執行人臉推論。
+- 指定 `--mosaic` 卻找不到權重時，程式會在開啟攝影機前停止。執行中模型載入或推論失敗時，會遮住整張底圖並顯示 `Mosaic ERROR`，修正問題後可關閉再開啟。**關閉會顯示原圖**。
+- 側臉、遮擋與遠距人臉可能漏偵測。`Mosaic ON (0)` 表示沒有偵測到人臉，仍可能有人入鏡。馬賽克無法保證匿名，分享畫面前請逐段檢查。
 
 ## 入座時間怎麼算
 

@@ -13,6 +13,7 @@ import torch
 from ultralytics import YOLO
 
 from climate_control import ClimateControl
+from face_mosaic.privacy import DEFAULT_WEIGHTS, FaceMosaic
 from pose_cog_classifier import PoseCoGClassifier
 from seat_calibration import SEATS_FILE, load_calibration, select_seats_interactive
 from seat_fusion_fall import FusionFallMonitor
@@ -48,7 +49,7 @@ TABLEWARE_NAMES = {"bowl", "cup", "fork", "knife", "spoon", "plate", "chopsticks
 BASE_TRACK_CONF = 0.28  # 保留原追蹤器的低分候選，椅子另行篩選。
 TRACK_IOU = 0.50
 
-CAMERA_WINDOW = "Seat Finder | K: skeleton   S: seats   P: pause   V: controls   Q: quit"
+CAMERA_WINDOW = "Seat Finder | M: mosaic   K: skeleton   S: seats   P: pause   V: controls   Q: quit"
 PANEL_WINDOW = "Virtual Control Panel"
 
 
@@ -194,7 +195,24 @@ def log_table_changes(log, tracker, previous, source_time, *, manual_id=None):
             previous[table_id] = current
 
 
-def run_camera(model, fall_monitor, seats_file, *, video=None, headless=False, table_log=None):
+def render_preview(frame, annotated, mosaic, climate, people_count, alert):
+    """保留未遮罩的標註畫面，暫停切換時只重畫預覽，不重跑追蹤。"""
+    display = annotated.copy()
+    camera_view = display[SUMMARY_HEIGHT:]
+    mosaic.update(frame)
+    mosaic.cover(camera_view)
+    draw_ac_hud_on_frame(camera_view, climate)
+    draw_people_hud_on_frame(camera_view, people_count)
+    if alert is not None:
+        alert_text, probability, _ = alert
+        draw_fall_alert_banner(camera_view, f"{alert_text} {probability:.1%}")
+    draw_label(display, mosaic.status, display.shape[1] - 165, 46, (145, 255, 175))
+    return display
+
+
+def run_camera(model, fall_monitor, seats_file, *, video=None, headless=False, table_log=None, mosaic=None):
+    if mosaic is None:
+        mosaic = FaceMosaic()
     climate = ClimateControl()
     cap = cv2.VideoCapture(0 if video is None else str(video))
     try:
@@ -215,7 +233,7 @@ def run_camera(model, fall_monitor, seats_file, *, video=None, headless=False, t
         paused = False
         show_panel = not headless
         show_skeleton = not headless
-        last_display = None
+        preview = None
         frame = None
         people_count, counts, fall_status = 0, Counter(), "Safety: OK"
         last_panel = draw_virtual_panel(climate, people_count, counts, fall_status, tracker)
@@ -282,27 +300,25 @@ def run_camera(model, fall_monitor, seats_file, *, video=None, headless=False, t
                     log_table_changes(table_log, tracker, previous_tables, source_time)
 
                     climate.update(people_count, seat_now, dt)
-                    camera_view = last_display[SUMMARY_HEIGHT:]
-                    draw_ac_hud_on_frame(camera_view, climate)
-                    draw_people_hud_on_frame(camera_view, people_count)
                     fps_text = f"{1 / smoothed_dt:.1f}" if smoothed_dt else "--"
                     draw_label(last_display, f"FPS {fps_text}", width - 105, 24, (145, 255, 175))
 
                     fall_status = "Safety: OK"
                     alert = fall_monitor.finish_frame()
                     if alert is not None:
-                        alert_text, probability, _ = alert
-                        fall_status = f"ALERT: {alert_text}"
-                        draw_fall_alert_banner(camera_view, f"{alert_text} {probability:.1%}")
+                        fall_status = f"ALERT: {alert[0]}"
                         if video is None:
                             fall_monitor.notify_if_due(alert, time.time())
 
                     last_panel = draw_virtual_panel(climate, people_count, counts, fall_status, tracker)
+                    preview = None
 
+            if frame is not None and preview is None:
+                preview = render_preview(frame, last_display, mosaic, climate, people_count, alert)
             if headless:
                 continue
-            if last_display is not None:
-                show_frame = last_display
+            if preview is not None:
+                show_frame = preview
                 notice = None
                 if signal_lost_at is not None:
                     notice = "Camera signal lost | Tables unavailable"
@@ -313,13 +329,17 @@ def run_camera(model, fall_monitor, seats_file, *, video=None, headless=False, t
                 elif release_message is not None and time.monotonic() < release_message[0]:
                     notice = release_message[1]
                 if notice is not None:
-                    show_frame = last_display.copy()
+                    show_frame = preview.copy()
                     draw_table_notice(show_frame, notice)
                 cv2.imshow(CAMERA_WINDOW, show_frame)
             if show_panel:
                 cv2.imshow(PANEL_WINDOW, last_panel)
 
             key = cv2.waitKey(20 if paused or signal_lost_at is not None else 1) & 0xFF
+            if key in (ord("m"), ord("M")):
+                mosaic.toggle()
+                preview = None
+                continue
             if release_input is not None:
                 if ord("0") <= key <= ord("9") and len(release_input) < 9:
                     release_input += chr(key)
@@ -359,7 +379,9 @@ def run_camera(model, fall_monitor, seats_file, *, video=None, headless=False, t
                 tracker.interrupt_tables()
                 fall_monitor.interrupt()
                 prev_time = None
-                updated = select_seats_interactive(frame, seats_file)
+                calibration_frame = frame.copy()
+                mosaic.cover(calibration_frame)
+                updated = select_seats_interactive(calibration_frame, seats_file)
                 if updated != calibration:
                     calibration = updated
                     tracker = calibration.make_tracker()
@@ -379,6 +401,8 @@ def prefer_legacy_file(path: Path) -> Path:
 
 def main():
     parser = argparse.ArgumentParser(description="Run seat and table detection on a camera or fixed-camera video.")
+    parser.add_argument("--mosaic", action="store_true", help="Pixelate detected faces from the first frame.")
+    parser.add_argument("--face-weights", type=Path, default=DEFAULT_WEIGHTS, help="Path to the face detector.")
     parser.add_argument("--video", type=Path, help="Replay a constant-frame-rate video instead of using the camera.")
     parser.add_argument("--seats", type=Path, default=prefer_legacy_file(SEATS_FILE), help="Calibration JSON path.")
     parser.add_argument("--table-log", type=Path, help="Write table state changes to a new JSONL file.")
@@ -389,6 +413,8 @@ def main():
     parser.add_argument("--model2-weights", type=Path, default=MODEL2_WEIGHTS_PATH,
                         help="Path to the fusion classifier weights.")
     args = parser.parse_args()
+    if args.mosaic and not args.face_weights.is_file():
+        parser.error(f"找不到人臉權重 {args.face_weights}。請依 README 下載或使用 --face-weights。")
     if args.headless and args.video is None:
         parser.error("--headless requires --video")
     if not args.model2_weights.is_file():
@@ -402,6 +428,7 @@ def run_detection(args, fall_log):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"啟動中... 運算裝置: {device}")
 
+    mosaic = FaceMosaic(args.face_weights, enabled=args.mosaic, device=device)
     model = YOLO(prefer_legacy_file(MODEL_PATH))
     pose_model = YOLO(prefer_legacy_file(POSE_MODEL_PATH))
     classifier = PoseCoGClassifier(args.model2_weights, device)
@@ -409,7 +436,8 @@ def run_detection(args, fall_log):
                                      pose_size=args.pose_size, comparison_log=fall_log)
     log = args.table_log.open("x", encoding="utf-8") if args.table_log else nullcontext()
     with log as table_log:
-        run_camera(model, fall_monitor, args.seats, video=args.video, headless=args.headless, table_log=table_log)
+        run_camera(model, fall_monitor, args.seats, video=args.video, headless=args.headless,
+                   table_log=table_log, mosaic=mosaic)
 
 
 if __name__ == "__main__":

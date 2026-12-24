@@ -17,7 +17,7 @@ pip install ultralytics opencv-python
 
 ## 執行方式
 
-> **注意**：`webcam_face_det.py` 內若仍使用 `runs\face_det\exp17\weights\best.pt` 等舊路徑，執行前請先將權重路徑改為指向本資料夾的 `best.pt`（例如 `Path(__file__).resolve().parent / "best.pt"`）。
+請將權重放在 `face_mosaic/best.pt`。以下指令單獨開啟攝影機測試，按 `m` 切換馬賽克。
 
 ```bash
 python face_mosaic/webcam_face_det.py
@@ -25,4 +25,4 @@ python face_mosaic/webcam_face_det.py
 
 ## 整合說明
 
-- 若需整合至主流程，可直接複用 `apply_mosaic(frame, x1, y1, x2, y2, block_size=15)` 函式，或將偵測與馬賽克步驟接入既有的影像擷取迴圈中。
+- 執行 `python seat_finder.py --mosaic` 可在座位主程式啟用馬賽克。`privacy.py` 的 `FaceMosaic` 直接讀取主程式的影格，不需同時執行獨立測試程式。偵測可能漏掉人臉，使用限制請見專案 README。
