@@ -1,1 +1,568 @@
+# ==========================================
+# 1. 安裝套件與環境設定（自動適配 GPU / CPU）
+# ==========================================
+!pip install -q ultralytics torch torchvision scikit-learn matplotlib pillow tqdm
+
+import os
+import re
+import glob
+import time
+import shutil
+import random
+import zipfile
+import numpy as np
+import torch
+import torch.nn as nn
+from torch.utils.data import Dataset, DataLoader
+from torchvision import transforms, models
+from PIL import Image
+from sklearn.metrics import classification_report, confusion_matrix
+import matplotlib.pyplot as plt
+from ultralytics import YOLO
+from tqdm.auto import tqdm
+import cv2
+
+
+def set_seed(seed=42):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+
+
+set_seed(42)
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+is_cuda = (device.type == "cuda")
+print("使用運算裝置:", device)
+if not is_cuda:
+    print("ℹ️ 目前為 CPU 模式：已自動啟用 CPU 加速設定（凍結前段卷積層 + 10 Epochs + 關閉 pin_memory 警告）。")
+
+# ==========================================
+# 2. 骨架與重心（Center of Gravity）特徵計算
+# ==========================================
+SKELETON_EDGES = [
+    (0, 1), (0, 2), (1, 3), (2, 4),
+    (5, 6), (5, 7), (7, 9), (6, 8), (8, 10),
+    (5, 11), (6, 12), (11, 12),
+    (11, 13), (13, 15), (12, 14), (14, 16),
+]
+
+KP_COG_WEIGHTS = {
+    0: 0.06, 1: 0.01, 2: 0.01, 3: 0.01, 4: 0.01,
+    5: 0.125, 6: 0.125,
+    7: 0.03, 8: 0.03, 9: 0.02, 10: 0.02,
+    11: 0.175, 12: 0.175,
+    13: 0.06, 14: 0.06,
+    15: 0.04, 16: 0.04,
+}
+
+POSE_FEATURE_DIM = 17 * 3 + 9  # 60 維
+
+
+def _avg_valid_points(kps, indices, conf_thresh=0.25):
+    pts = [kps[i, :2] for i in indices if kps[i, 2] >= conf_thresh]
+    return np.mean(pts, axis=0) if pts else None
+
+
+def compute_cog_and_geometry(kps_xyc, img_w, img_h, conf_thresh=0.25):
+    norm_kps = np.zeros((17, 3), dtype=np.float32)
+    norm_kps[:, 0] = np.clip(kps_xyc[:, 0] / max(img_w, 1), 0.0, 1.0)
+    norm_kps[:, 1] = np.clip(kps_xyc[:, 1] / max(img_h, 1), 0.0, 1.0)
+    norm_kps[:, 2] = np.clip(kps_xyc[:, 2], 0.0, 1.0)
+
+    valid_mask = norm_kps[:, 2] >= conf_thresh
+    pose_valid = 1.0 if np.sum(valid_mask) >= 4 else 0.0
+
+    w_sum = 0.0
+    cog_x, cog_y = 0.5, 0.5
+    if np.any(valid_mask):
+        wx, wy = 0.0, 0.0
+        for idx, wt in KP_COG_WEIGHTS.items():
+            if norm_kps[idx, 2] >= conf_thresh:
+                wx += norm_kps[idx, 0] * wt
+                wy += norm_kps[idx, 1] * wt
+                w_sum += wt
+        if w_sum > 1e-6:
+            cog_x = wx / w_sum
+            cog_y = wy / w_sum
+
+    cog_height_ratio = 1.0 - cog_y
+
+    shoulder_mid = _avg_valid_points(norm_kps, [5, 6], conf_thresh)
+    hip_mid = _avg_valid_points(norm_kps, [11, 12], conf_thresh)
+    head_mid = _avg_valid_points(norm_kps, [0, 1, 2, 3, 4], conf_thresh)
+    ankle_mid = _avg_valid_points(norm_kps, [15, 16], conf_thresh)
+
+    if shoulder_mid is not None and hip_mid is not None:
+        dx = shoulder_mid[0] - hip_mid[0]
+        dy = hip_mid[1] - shoulder_mid[1]
+        torso_angle_deg = float(np.degrees(np.arctan2(abs(dx), max(abs(dy), 1e-6))))
+        is_inverted = 1.0 if shoulder_mid[1] > hip_mid[1] else 0.0
+    else:
+        torso_angle_deg = 45.0 if img_w > img_h else 15.0
+        is_inverted = 0.0
+
+    torso_angle_norm = torso_angle_deg / 90.0
+
+    if np.sum(valid_mask) >= 2:
+        xs = norm_kps[valid_mask, 0]
+        ys = norm_kps[valid_mask, 1]
+        skel_aspect = float(np.clip((xs.max() - xs.min()) / max(ys.max() - ys.min(), 1e-3), 0.0, 5.0) / 5.0)
+    else:
+        skel_aspect = float(np.clip((img_w / max(img_h, 1)) / 5.0, 0.0, 1.0))
+
+    crop_aspect = float(np.clip((img_w / max(img_h, 1)) / 5.0, 0.0, 1.0))
+    cog_above_ankle = float(ankle_mid[1] - cog_y) if ankle_mid is not None else float(0.85 - cog_y)
+    head_above_hip = float(hip_mid[1] - head_mid[1]) if (head_mid is not None and hip_mid is not None) else 0.0
+
+    geo_feats = np.array([
+        cog_x, cog_y, cog_height_ratio, torso_angle_norm, is_inverted,
+        skel_aspect, crop_aspect, cog_above_ankle, head_above_hip,
+    ], dtype=np.float32)
+
+    feat_vec = np.concatenate([norm_kps.flatten(), geo_feats], axis=0)
+    info = {
+        "cog_xy": (cog_x * img_w, cog_y * img_h),
+        "cog_height_ratio": cog_height_ratio,
+        "torso_angle_deg": torso_angle_deg,
+        "pose_valid": bool(pose_valid),
+        "kps_px": kps_xyc.copy(),
+    }
+    return feat_vec, info
+
+
+def extract_pose_from_crop(crop_bgr, pose_model):
+    h, w = crop_bgr.shape[:2]
+    res = pose_model.predict(crop_bgr, conf=0.20, device=device, verbose=False)
+    best_kps = np.zeros((17, 3), dtype=np.float32)
+    best_area = -1.0
+
+    for r in res:
+        if r.keypoints is None or len(r.keypoints) == 0:
+            continue
+        kps_data = r.keypoints.data.cpu().numpy()
+        boxes_xyxy = r.boxes.xyxy.cpu().numpy() if r.boxes is not None else None
+        for i in range(len(kps_data)):
+            if boxes_xyxy is not None and i < len(boxes_xyxy):
+                x1, y1, x2, y2 = boxes_xyxy[i]
+                area = max(0.0, x2 - x1) * max(0.0, y2 - y1)
+            else:
+                area = float(np.sum(kps_data[i, :, 2] > 0.2))
+            if area > best_area:
+                best_area = area
+                best_kps = kps_data[i].astype(np.float32)
+
+    return compute_cog_and_geometry(best_kps, w, h)
+
+
+# ==========================================
+# 3. 解壓縮並整理資料集（若已有快取則自動跳過重複處理）
+# ==========================================
+zip_path = "/content/archive.zip"
+extract_dir = "/content/archive_extracted"
+out_root = "/content/fall_cls_dataset"
+cache_file = os.path.join(out_root, "pose_cog_cache.pt")
+FORCE_REBUILD = False
+
+if os.path.exists(cache_file) and not FORCE_REBUILD:
+    print("偵測到已整理好的資料集與骨架重心快取，直接載入！")
+    pose_cache = torch.load(cache_file, map_location="cpu", weights_only=False)
+else:
+    while glob.glob("/content/*.tmp") or glob.glob("/content/archive.zip*tmp*"):
+        print("偵測到檔案仍在背景上傳中，等待 3 秒...")
+        time.sleep(3)
+
+    if not os.path.exists(zip_path):
+        raise FileNotFoundError("找不到 /content/archive.zip，請確認左側檔案區已上傳完成。")
+
+    for _ in range(10):
+        try:
+            with zipfile.ZipFile(zip_path, "r") as zf:
+                if zf.testzip() is None:
+                    break
+        except zipfile.BadZipFile:
+            print("壓縮檔仍在寫入中，等待 2 秒...")
+            time.sleep(2)
+
+    shutil.rmtree(extract_dir, ignore_errors=True)
+    os.makedirs(extract_dir, exist_ok=True)
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        members = zf.infolist()
+        for member in tqdm(members, desc="1/4 解壓縮 archive.zip", unit="檔"):
+            zf.extract(member, extract_dir)
+
+    dataset_base = None
+    for root, dirs, _ in os.walk(extract_dir):
+        if os.path.basename(root) == "fall_dataset" and os.path.isdir(os.path.join(root, "images")):
+            dataset_base = root
+            break
+    if dataset_base is None:
+        for root, dirs, _ in os.walk(extract_dir):
+            if os.path.isdir(os.path.join(root, "images", "train")):
+                dataset_base = root
+                break
+    if dataset_base is None:
+        raise FileNotFoundError("解壓縮後找不到 fall_dataset/images 或 images/train 資料夾")
+
+    print("資料集根目錄:", dataset_base)
+
+    shutil.rmtree(out_root, ignore_errors=True)
+    for split in ["train", "val"]:
+        for cls in ["normal", "fall"]:
+            os.makedirs(os.path.join(out_root, split, cls), exist_ok=True)
+
+    print("正在下載/載入 YOLO11s-Pose 模型...")
+    pose_model = YOLO("yolo11s-pose.pt")
+    pose_model.to(device)
+
+    def get_label_from_filename(filename):
+        name = os.path.splitext(filename)[0].strip().lower()
+        if re.match(r"^not[\s_]*fall", name):
+            return "normal"
+        if name.startswith("fall"):
+            return "fall"
+        return None
+
+    def crop_by_yolo_txt(img, txt_path, pad_ratio=0.06):
+        h, w, _ = img.shape
+        crops = []
+        if not os.path.exists(txt_path):
+            return crops
+        with open(txt_path, "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                parts = line.strip().split()
+                if len(parts) < 5:
+                    continue
+                _, cx, cy, bw, bh = map(float, parts[:5])
+                px = (bw * pad_ratio) * w
+                py = (bh * pad_ratio) * h
+                x1 = max(0, int((cx - bw / 2.0) * w - px))
+                y1 = max(0, int((cy - bh / 2.0) * h - py))
+                x2 = min(w, int((cx + bw / 2.0) * w + px))
+                y2 = min(h, int((cy + bh / 2.0) * h + py))
+                if (x2 - x1) >= 20 and (y2 - y1) >= 20:
+                    crops.append(img[y1:y2, x1:x2])
+        return crops
+
+    pose_cache = {"train": {}, "val": {}}
+    for split in ["train", "val"]:
+        img_dir = os.path.join(dataset_base, "images", split)
+        lbl_dir = os.path.join(dataset_base, "labels", split)
+        if not os.path.isdir(img_dir):
+            continue
+
+        img_files = []
+        for ext in ("*.jpg", "*.jpeg", "*.png", "*.webp"):
+            img_files.extend(glob.glob(os.path.join(img_dir, ext)))
+
+        saved_cnt = {"normal": 0, "fall": 0}
+        pose_hit_cnt = 0
+
+        pbar = tqdm(img_files, desc=f"2/4 整理 [{split}] 影像與骨架重心", unit="張")
+        for img_path in pbar:
+            fname = os.path.basename(img_path)
+            label = get_label_from_filename(fname)
+            if label is None:
+                continue
+
+            img = cv2.imread(img_path)
+            if img is None:
+                continue
+
+            stem = os.path.splitext(fname)[0]
+            txt_path = os.path.join(lbl_dir, f"{stem}.txt")
+            crops = crop_by_yolo_txt(img, txt_path)
+
+            if len(crops) == 0:
+                res = pose_model.predict(img, classes=[0], conf=0.3, device=device, verbose=False)
+                h, w, _ = img.shape
+                for r in res:
+                    for box in r.boxes:
+                        x1, y1, x2, y2 = map(int, box.xyxy[0])
+                        c = img[max(0, y1):min(h, y2), max(0, x1):min(w, x2)]
+                        if c.size > 0 and (x2 - x1) >= 20 and (y2 - y1) >= 20:
+                            crops.append(c)
+            if len(crops) == 0:
+                crops = [img]
+
+            for idx, crop in enumerate(crops):
+                out_name = f"{split}_{stem}_{idx}.jpg"
+                save_img_path = os.path.join(out_root, split, label, out_name)
+                cv2.imwrite(save_img_path, crop)
+
+                feat_vec, info = extract_pose_from_crop(crop, pose_model)
+                pose_cache[split][save_img_path] = feat_vec
+                if info["pose_valid"]:
+                    pose_hit_cnt += 1
+                saved_cnt[label] += 1
+
+            pbar.set_postfix({
+                "normal": saved_cnt["normal"],
+                "fall": saved_cnt["fall"],
+                "pose_ok": pose_hit_cnt,
+            })
+
+    torch.save(pose_cache, cache_file)
+
+# ==========================================
+# 4. 雙分支融合模型訓練（GPU / CPU 自動最佳化）
+# ==========================================
+class FallPoseDataset(Dataset):
+    def __init__(self, root_dir, pose_dict, is_train=True):
+        self.samples = []
+        self.classes = sorted([
+            d for d in os.listdir(root_dir)
+            if os.path.isdir(os.path.join(root_dir, d))
+        ])
+        self.class_to_idx = {c: i for i, c in enumerate(self.classes)}
+        self.pose_dict = pose_dict
+        self.is_train = is_train
+
+        for c in self.classes:
+            c_dir = os.path.join(root_dir, c)
+            for fname in sorted(os.listdir(c_dir)):
+                fpath = os.path.join(c_dir, fname)
+                if os.path.isfile(fpath):
+                    self.samples.append((fpath, self.class_to_idx[c]))
+
+        self.targets = [y for _, y in self.samples]
+
+        if is_train:
+            self.img_transform = transforms.Compose([
+                transforms.Resize((224, 224)),
+                transforms.ColorJitter(brightness=0.2, contrast=0.2, saturation=0.15),
+                transforms.ToTensor(),
+                transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225]),
+            ])
+        else:
+            self.img_transform = transforms.Compose([
+                transforms.Resize((224, 224)),
+                transforms.ToTensor(),
+                transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225]),
+            ])
+
+    def __len__(self):
+        return len(self.samples)
+
+    def __getitem__(self, idx):
+        fpath, label = self.samples[idx]
+        img = Image.open(fpath).convert("RGB")
+        pose_feat = self.pose_dict.get(
+            fpath, np.zeros(POSE_FEATURE_DIM, dtype=np.float32)
+        ).copy()
+
+        if self.is_train and random.random() < 0.5:
+            img = img.transpose(Image.FLIP_LEFT_RIGHT)
+            for k in range(17):
+                if pose_feat[k * 3 + 2] > 0:
+                    pose_feat[k * 3] = 1.0 - pose_feat[k * 3]
+            pose_feat[51] = 1.0 - pose_feat[51]
+
+        return self.img_transform(img), torch.tensor(pose_feat, dtype=torch.float32), label
+
+
+class PoseCoGFallNet(nn.Module):
+    def __init__(self, pose_dim=POSE_FEATURE_DIM, num_classes=2):
+        super().__init__()
+        backbone = models.resnet18(weights=models.ResNet18_Weights.DEFAULT)
+        vis_dim = backbone.fc.in_features
+        backbone.fc = nn.Identity()
+        self.visual_encoder = backbone
+
+        self.pose_encoder = nn.Sequential(
+            nn.Linear(pose_dim, 128),
+            nn.LayerNorm(128),
+            nn.ReLU(inplace=True),
+            nn.Dropout(0.2),
+            nn.Linear(128, 64),
+            nn.ReLU(inplace=True),
+        )
+
+        self.fusion_head = nn.Sequential(
+            nn.Linear(vis_dim + 64, 128),
+            nn.ReLU(inplace=True),
+            nn.Dropout(0.3),
+            nn.Linear(128, num_classes),
+        )
+
+    def forward(self, img_x, pose_x):
+        v_feat = self.visual_encoder(img_x)
+        p_feat = self.pose_encoder(pose_x)
+        return self.fusion_head(torch.cat([v_feat, p_feat], dim=1))
+
+
+train_ds = FallPoseDataset(os.path.join(out_root, "train"), pose_cache["train"], is_train=True)
+val_ds = FallPoseDataset(os.path.join(out_root, "val"), pose_cache["val"], is_train=False)
+
+batch_size = 16
+num_workers = 2 if is_cuda else 0
+train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True, num_workers=num_workers, pin_memory=is_cuda)
+val_loader = DataLoader(val_ds, batch_size=batch_size, shuffle=False, num_workers=num_workers, pin_memory=is_cuda)
+
+class_names = train_ds.classes
+num_classes = len(class_names)
+print("類別對應:", class_names)
+
+targets = np.array(train_ds.targets)
+counts = np.bincount(targets, minlength=num_classes)
+weights = 1.0 / np.maximum(counts, 1)
+weights = weights / weights.sum() * num_classes
+criterion = nn.CrossEntropyLoss(weight=torch.tensor(weights, dtype=torch.float32, device=device))
+
+model = PoseCoGFallNet(pose_dim=POSE_FEATURE_DIM, num_classes=num_classes).to(device)
+
+# 若是 CPU，凍結 ResNet18 前段卷積層以大幅加速訓練
+if not is_cuda:
+    for name, param in model.visual_encoder.named_parameters():
+        if not name.startswith("layer4"):
+            param.requires_grad = False
+
+optimizer = torch.optim.AdamW(filter(lambda p: p.requires_grad, model.parameters()), lr=1e-4, weight_decay=1e-4)
+epochs = 20 if is_cuda else 10
+scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs)
+
+best_val_acc = 0.0
+save_path = "/content/pose_cog_fall_classifier.pth"
+history = {"train_loss": [], "train_acc": [], "val_loss": [], "val_acc": []}
+
+epoch_bar = tqdm(range(1, epochs + 1), desc="3/4 總訓練進度 (Epochs)", position=0)
+for epoch in epoch_bar:
+    model.train()
+    tr_loss, tr_correct, tr_total = 0.0, 0, 0
+
+    train_bar = tqdm(train_loader, desc=f"第 {epoch}/{epochs} 次訓練", leave=False, position=1)
+    for img_x, pose_x, y in train_bar:
+        img_x, pose_x, y = img_x.to(device), pose_x.to(device), y.to(device)
+        optimizer.zero_grad()
+        out = model(img_x, pose_x)
+        loss = criterion(out, y)
+        loss.backward()
+        optimizer.step()
+
+        bs = y.size(0)
+        tr_loss += loss.item() * bs
+        tr_correct += (out.argmax(1) == y).sum().item()
+        tr_total += bs
+        train_bar.set_postfix({
+            "loss": f"{loss.item():.4f}",
+            "acc": f"{(tr_correct / max(1, tr_total)) * 100:.2f}%",
+        })
+
+    model.eval()
+    va_loss, va_correct, va_total = 0.0, 0, 0
+    val_bar = tqdm(val_loader, desc=f"第 {epoch}/{epochs} 次驗證", leave=False, position=1)
+    with torch.no_grad():
+        for img_x, pose_x, y in val_bar:
+            img_x, pose_x, y = img_x.to(device), pose_x.to(device), y.to(device)
+            out = model(img_x, pose_x)
+            loss = criterion(out, y)
+
+            bs = y.size(0)
+            va_loss += loss.item() * bs
+            va_correct += (out.argmax(1) == y).sum().item()
+            va_total += bs
+
+    scheduler.step()
+
+    tr_loss /= max(1, tr_total)
+    va_loss /= max(1, va_total)
+    tr_acc = tr_correct / max(1, tr_total)
+    va_acc = va_correct / max(1, va_total)
+
+    history["train_loss"].append(tr_loss)
+    history["train_acc"].append(tr_acc)
+    history["val_loss"].append(va_loss)
+    history["val_acc"].append(va_acc)
+
+    epoch_bar.set_postfix({
+        "tr_loss": f"{tr_loss:.4f}",
+        "tr_acc": f"{tr_acc*100:.1f}%",
+        "va_loss": f"{va_loss:.4f}",
+        "va_acc": f"{va_acc*100:.1f}%",
+    })
+
+    print(
+        f"次數 [{epoch:02d}/{epochs:02d}] | "
+        f"訓練準確率: {tr_acc*100:.2f}% | 訓練損失率: {tr_loss:.4f} | "
+        f"驗證準確率: {va_acc*100:.2f}% | 驗證損失率: {va_loss:.4f}"
+    )
+
+    if va_acc >= best_val_acc:
+        best_val_acc = va_acc
+        torch.save({
+            "model_state_dict": model.state_dict(),
+            "class_names": class_names,
+            "pose_dim": POSE_FEATURE_DIM,
+            "best_val_acc": best_val_acc,
+            "best_val_loss": va_loss,
+            "train_acc": tr_acc,
+            "train_loss": tr_loss,
+            "history": history,
+        }, save_path)
+
+# ==========================================
+# 5. 測試最佳權重、輸出損失率與圖表並自動下載
+# ==========================================
+ckpt = torch.load(save_path, map_location=device, weights_only=False)
+model.load_state_dict(ckpt["model_state_dict"])
+model.eval()
+
+test_loss_sum, test_correct, test_total = 0.0, 0, 0
+y_true, y_pred = [], []
+
+with torch.no_grad():
+    for img_x, pose_x, y in tqdm(val_loader, desc="4/4 最終測試評估"):
+        img_x, pose_x, y = img_x.to(device), pose_x.to(device), y.to(device)
+        out = model(img_x, pose_x)
+        loss = criterion(out, y)
+
+        bs = y.size(0)
+        test_loss_sum += loss.item() * bs
+        preds = out.argmax(1)
+        test_correct += (preds == y).sum().item()
+        test_total += bs
+
+        y_pred.extend(preds.cpu().numpy())
+        y_true.extend(y.cpu().numpy())
+
+final_val_loss = test_loss_sum / max(1, test_total)
+final_val_acc = (test_correct / max(1, test_total)) * 100
+final_train_acc = history["train_acc"][-1] * 100
+final_train_loss = history["train_loss"][-1]
+
+print("\n================ 最終訓練與測試結果 ================")
+print(f"總訓練次數 (Epochs): {epochs}")
+print(f"最終訓練準確率 (Final Train Accuracy): {final_train_acc:.2f}%")
+print(f"最終訓練損失率 (Final Train Loss):     {final_train_loss:.4f}")
+print(f"最佳驗證準確率 (Best Val Accuracy):    {best_val_acc*100:.2f}%")
+print(f"最佳權重測試準確率 (Test Accuracy):    {final_val_acc:.2f}%")
+print(f"最佳權重測試損失率 (Test Loss):        {final_val_loss:.4f}")
+print("====================================================")
+print("\nConfusion Matrix:\n", confusion_matrix(y_true, y_pred))
+print("\nClassification Report:\n", classification_report(y_true, y_pred, target_names=class_names, digits=4))
+
+chart_path = "/content/training_curves.png"
+plt.figure(figsize=(10, 4))
+plt.subplot(1, 2, 1)
+plt.plot(history["train_loss"], label="Train Loss")
+plt.plot(history["val_loss"], label="Val Loss")
+plt.title("Loss")
+plt.xlabel("Epoch")
+plt.ylabel("Loss")
+plt.legend()
+
+plt.subplot(1, 2, 2)
+plt.plot(np.array(history["train_acc"]) * 100, label="Train Acc (%)")
+plt.plot(np.array(history["val_acc"]) * 100, label="Val Acc (%)")
+plt.title("Accuracy (%)")
+plt.xlabel("Epoch")
+plt.ylabel("Accuracy (%)")
+plt.legend()
+plt.tight_layout()
+plt.savefig(chart_path, dpi=150)
+plt.show()
+
+from google.colab import files
+files.download(save_path)
+files.download(chart_path)
 
